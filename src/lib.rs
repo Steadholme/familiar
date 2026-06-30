@@ -20,6 +20,7 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod flows;
 pub mod handlers;
 pub mod markdown;
 pub mod ratelimit;
@@ -41,7 +42,10 @@ use crate::store::{InMemoryStore, PgStore, Store};
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    /// The `/chat` conversation + message store.
     pub store: Arc<dyn Store>,
+    /// The `/flows` flow + run store (cascade's domain, folded in over the same DB).
+    pub flows: Arc<dyn crate::flows::store::FlowStore>,
     pub rate: Arc<RateLimiter>,
     pub http: reqwest::Client,
     pub audit: AuditSink,
@@ -51,6 +55,7 @@ pub struct AppState {
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(handlers::health::healthz))
+        // --- /chat route group: conversations + messages ---------------------
         .route("/", get(handlers::chat::index))
         .route("/api/conversations", post(handlers::chat::create_conversation))
         .route(
@@ -61,6 +66,11 @@ pub fn app(state: AppState) -> Router {
             "/api/conversations/{id}/messages",
             post(handlers::chat::post_message),
         )
+        // --- /flows route group: flows + runs (the cascade step-DSL engine) --
+        .route("/flows", get(flows::handlers::console::index))
+        .route("/api/flows", post(flows::handlers::console::create_flow))
+        .route("/api/flows/{id}/run", post(flows::handlers::console::run_flow))
+        .route("/flows/run/{id}", get(flows::handlers::runs::view))
         .with_state(state)
 }
 
@@ -76,6 +86,7 @@ pub fn build_dev_state() -> AppState {
     AppState {
         config: Arc::new(config),
         store: Arc::new(InMemoryStore::new()),
+        flows: Arc::new(crate::flows::store::InMemoryFlowStore::new()),
         rate,
         http: build_http_client(),
         audit: AuditSink::disabled(),
@@ -94,8 +105,13 @@ pub fn build_dev_state() -> AppState {
 pub async fn build_state_from_env() -> Result<AppState, String> {
     let config = Config::from_env();
 
+    // One store kind selects BOTH domains: `/chat` (conversations/messages) and `/flows`
+    // (flows/runs). In `postgres` mode both schemas live in the SAME database (two pools, one URL);
+    // each runs its own idempotent migration.
     let store_kind = env_nonempty("FAMILIAR_STORE").unwrap_or_else(|| "memory".to_string());
-    let store: Arc<dyn Store> = match store_kind.as_str() {
+    let store: Arc<dyn Store>;
+    let flows: Arc<dyn crate::flows::store::FlowStore>;
+    match store_kind.as_str() {
         "postgres" => {
             let database_url = env_nonempty("FAMILIAR_DATABASE_URL")
                 .or_else(|| env_nonempty("DATABASE_URL"))
@@ -107,10 +123,21 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
             pg.migrate()
                 .await
                 .map_err(|e| format!("run migration: {e}"))?;
-            tracing::info!("postgres store ready (migrated)");
-            Arc::new(pg)
+            let pg_flows = crate::flows::store::PgFlowStore::connect(&database_url)
+                .await
+                .map_err(|e| format!("connect postgres (flows): {e}"))?;
+            pg_flows
+                .migrate()
+                .await
+                .map_err(|e| format!("run flows migration: {e}"))?;
+            tracing::info!("postgres stores ready (chat + flows migrated, one database)");
+            store = Arc::new(pg);
+            flows = Arc::new(pg_flows);
         }
-        "memory" => Arc::new(InMemoryStore::new()),
+        "memory" => {
+            store = Arc::new(InMemoryStore::new());
+            flows = Arc::new(crate::flows::store::InMemoryFlowStore::new());
+        }
         other => return Err(format!("unknown FAMILIAR_STORE={other} (use memory|postgres)")),
     };
 
@@ -130,6 +157,7 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
     Ok(AppState {
         config: Arc::new(config),
         store,
+        flows,
         rate,
         http: build_http_client(),
         audit,

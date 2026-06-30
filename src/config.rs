@@ -8,6 +8,9 @@
 /// Default listen address (all interfaces, internal-only port 9200).
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:9200";
 
+/// Public base URL of this console (used by the `/flows` route group for absolute links / hints).
+pub const DEFAULT_PUBLIC_BASE_URL: &str = "https://ami.w33d.xyz";
+
 /// Default Relay chat-completions endpoint (the in-network sovereign gateway).
 pub const DEFAULT_RELAY_URL: &str = "http://relay:9080/v1/chat/completions";
 
@@ -40,6 +43,9 @@ Retrieval over estate content belongs to Grimoire; you are the conversational su
 pub struct Config {
     /// Listen address (`BIND_ADDR`).
     pub bind_addr: String,
+    /// Public base URL of this console (`PUBLIC_BASE_URL`). Used by the `/flows` route group for
+    /// absolute links / hints.
+    pub public_base_url: String,
     /// Relay chat-completions endpoint (`RELAY_URL`).
     pub relay_url: String,
     /// Bearer key sent to Relay (`FAMILIAR_RELAY_KEY`). Empty string when unset.
@@ -59,6 +65,7 @@ impl Config {
     pub fn dev() -> Self {
         Config {
             bind_addr: DEFAULT_BIND_ADDR.to_string(),
+            public_base_url: DEFAULT_PUBLIC_BASE_URL.to_string(),
             relay_url: DEFAULT_RELAY_URL.to_string(),
             relay_key: String::new(),
             relay_model: DEFAULT_RELAY_MODEL.to_string(),
@@ -73,6 +80,9 @@ impl Config {
         let mut config = Config::dev();
         if let Some(v) = env_nonempty("BIND_ADDR") {
             config.bind_addr = v;
+        }
+        if let Some(v) = env_nonempty("PUBLIC_BASE_URL") {
+            config.public_base_url = v.trim_end_matches('/').to_string();
         }
         if let Some(v) = env_nonempty("RELAY_URL").or_else(|| env_nonempty("FAMILIAR_RELAY_URL")) {
             config.relay_url = v;

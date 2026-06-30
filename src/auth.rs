@@ -20,6 +20,28 @@ pub const HEADER_SUBJECT: &str = "x-auth-subject";
 pub const HEADER_EMAIL: &str = "x-auth-email";
 pub const HEADER_SCOPE: &str = "x-auth-scope";
 
+/// Dev/test fallback identity used ONLY by the `/flows` route group when no gateway headers are
+/// present (local `cargo run` or the DB-free test suite). In production every request arrives with
+/// `X-Auth-*` injected. (The `/chat` route group is stricter — it uses [`require_user`] and 401s.)
+pub const DEV_SUBJECT: &str = "dev-user";
+pub const DEV_EMAIL: &str = "dev@familiar.local";
+
+/// The authenticated user for the flows console. Subject is the ownership key; email is display-only.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub subject: String,
+    pub email: String,
+}
+
+/// Resolve the current user from the gateway-injected headers, falling back to the dev identity when
+/// none are present (so the flows console still runs DB-free locally and in tests — cascade parity).
+pub fn identity(headers: &HeaderMap) -> Identity {
+    Identity {
+        subject: user_sub(headers).unwrap_or_else(|| DEV_SUBJECT.to_string()),
+        email: user_email(headers).unwrap_or_else(|| DEV_EMAIL.to_string()),
+    }
+}
+
 /// Double-submit CSRF cookie. `__Host-` prefix => Secure + Path=/ + no Domain, so the browser
 /// only ever returns it over TLS to this exact host.
 pub const CSRF_COOKIE: &str = "__Host-csrf";
@@ -113,6 +135,13 @@ pub fn ensure_csrf(headers: &HeaderMap) -> (String, Option<String>) {
             (token, Some(set))
         }
     }
+}
+
+/// Double-submit predicate (bool form): `true` when the `submitted` form token equals the
+/// `__Host-csrf` cookie. The `/flows` handlers use this (they render their own branded error on a
+/// mismatch); the `/chat` handlers use [`verify_csrf`]. Both share ONE cookie + token scheme.
+pub fn csrf_ok(headers: &HeaderMap, submitted: &str) -> bool {
+    verify_csrf(headers, submitted).is_ok()
 }
 
 /// Double-submit check: the `submitted` form token must equal the `__Host-csrf` cookie.

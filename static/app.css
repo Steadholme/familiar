@@ -315,3 +315,146 @@ hr { border: none; border-top: 1px solid var(--border); margin: 20px 0; }
   .conv-item { flex: 1 1 45%; }
   .msg { max-width: 92%; }
 }
+
+/* ==========================================================================
+   Cross-surface nav (Chat <-> Flows) — one Relay console, two route groups.
+   A subtle segmented pill rendered on both surfaces; the active item is tinted.
+   ========================================================================== */
+.surface-nav {
+  display: inline-flex; gap: 2px; padding: 3px; margin: 0 0 14px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.surface-nav__item {
+  padding: 5px 14px; border-radius: var(--radius-sm); border: 1px solid transparent;
+  font-size: 12.5px; font-weight: 550; line-height: 1.4; color: var(--ink-2);
+  transition: background .1s, color .1s;
+}
+.surface-nav__item:hover { color: var(--ink); background: var(--surface); }
+.surface-nav__item--active,
+.surface-nav__item--active:hover {
+  background: var(--accent-soft); color: var(--accent-2); border-color: var(--accent-border);
+}
+
+/* ==========================================================================
+   Flows — the /flows route group's components on the Odyssey kit (folded in
+   from the retired `cascade` service). Flow editor, flow cards, the run
+   transcript, the recent-runs table, status pills and the branded error page.
+   Same vocabulary as the base kit above, just the classes the flows templates
+   add. The base chrome (topbar/brand/userchip/btn/card/field/...) is shared.
+   ========================================================================== */
+
+/* ---- brand product pill (app-bar) -------------------------------------- */
+.brand__product {
+  font-size: 12px; font-weight: 600; color: var(--accent-2);
+  background: var(--accent-soft); border: 1px solid var(--accent-border);
+  border-radius: 6px; padding: 2px 9px; letter-spacing: 0; line-height: 1.4;
+}
+
+/* ---- console head: inline code chips + badge alignment ------------------ */
+.console__head h1 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; word-break: break-word; }
+.console__head .sub code,
+.console__head code,
+.flow-card__meta code,
+.log__hash code,
+.field__hint code,
+.field > label code {
+  font-family: var(--mono); font-size: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 1px 6px; color: var(--accent-2);
+}
+
+/* ---- layout (reading-weighted two-column) ------------------------------ */
+.layout { grid-template-columns: 1.2fr 1fr; gap: 20px; }
+@media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+.card__body--list { padding: 0; }
+
+/* ---- create-flow form -------------------------------------------------- */
+.field__hint { margin: 8px 0 0; font-size: 12.5px; color: var(--ink-3); line-height: 1.55; }
+.run-form { margin-top: 10px; }
+.run-form textarea { min-height: 56px; margin-bottom: 8px; }
+
+/* ---- alerts ------------------------------------------------------------ */
+.alert {
+  padding: 11px 14px; border-radius: var(--radius-sm); font-size: 13.5px;
+  border: 1px solid var(--border); background: var(--surface-2); margin-bottom: 18px;
+}
+.alert-danger { background: var(--down-soft); border-color: var(--down-border); color: var(--down-ink); }
+
+/* ---- status pills (run lifecycle) -------------------------------------- */
+.state-badge {
+  display: inline-flex; align-items: center; font-size: 11.5px; font-weight: 550;
+  padding: 2px 8px; border-radius: 6px; letter-spacing: 0;
+  background: var(--accent-soft); color: var(--accent-2); border: 1px solid var(--accent-border);
+}
+.state-badge--open { background: var(--ok-soft); color: var(--ok-ink); border-color: var(--ok-border); }
+.state-badge--degraded { background: var(--warn-soft); color: var(--warn-ink); border-color: var(--warn-border); }
+.state-badge--running { background: var(--accent-soft); color: var(--accent-2); border-color: var(--accent-border); }
+.state-badge--closed { background: var(--surface-2); color: var(--ink-3); border-color: var(--border-2); }
+
+/* ---- flow cards -------------------------------------------------------- */
+.flow-card {
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  padding: 14px 16px; background: var(--surface-2);
+}
+.flow-card + .flow-card { margin-top: 14px; }
+.flow-card__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.flow-card__name { font-size: 14px; font-weight: 600; color: var(--ink); }
+.flow-card__meta { font-size: 12px; color: var(--ink-3); }
+.flow-card__desc { margin: 8px 0 0; color: var(--ink-2); font-size: 13px; }
+.flow-card__steps {
+  margin: 12px 0; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 12px 14px;
+  font-family: var(--mono); font-size: 12px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-word; color: var(--ink-2);
+}
+
+/* ---- run transcript ---------------------------------------------------- */
+.run-step {
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  padding: 16px 18px; background: var(--surface-2);
+}
+.run-step + .run-step { margin-top: 14px; }
+.run-step__head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; flex-wrap: wrap; }
+.run-step__idx {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; border-radius: 6px;
+  background: var(--accent-soft); color: var(--accent-2);
+  border: 1px solid var(--accent-border); font-size: 11.5px; font-weight: 600;
+}
+.run-step__name { font-weight: 600; font-family: var(--mono); font-size: 13px; color: var(--ink); }
+.run-step__block { margin-top: 12px; }
+.run-step__label {
+  font-size: 11px; font-weight: 600; color: var(--ink-3);
+  text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px;
+}
+.run-step__text {
+  margin: 0; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 12px 14px;
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-word; color: var(--ink);
+}
+
+/* ---- recent-runs table ------------------------------------------------- */
+.log-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.log-table thead th {
+  text-align: left; font-size: 11.5px; font-weight: 600; letter-spacing: .02em;
+  color: var(--ink-3); padding: 11px 16px; border-bottom: 1px solid var(--border);
+}
+.log-table tbody td { padding: 12px 16px; border-bottom: 1px solid var(--border); color: var(--ink-2); vertical-align: middle; }
+.log-table tbody tr:last-child td { border-bottom: 0; }
+.log-table tbody tr:hover { background: var(--surface-2); }
+.log__when { color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.log__model { font-weight: 600; }
+.log__hash code { font-size: 11.5px; }
+.log-empty { padding: 40px 18px; color: var(--ink-3); font-size: 14px; text-align: center; }
+
+/* ---- branded error / message page -------------------------------------- */
+.card--message { max-width: 540px; margin: 56px auto 0; text-align: center; }
+.card--message .card__body { padding: 44px 36px; }
+.status-code { font-size: 40px; font-weight: 600; letter-spacing: -.02em; color: var(--accent-2); font-family: var(--mono); }
+.message-heading { margin: 10px 0; font-size: 20px; font-weight: 600; }
+.message-body { margin: 0 0 24px; color: var(--ink-2); }
+
+/* ---- responsive -------------------------------------------------------- */
+@media (max-width: 640px) { .log__hash { display: none; } }

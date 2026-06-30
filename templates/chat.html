@@ -11,6 +11,7 @@
 {{TOPBAR}}
 <main class="chat">
   <aside class="chat__sidebar">
+    {{NAV}}
     <form class="newchat" method="post" action="/api/conversations">
       <input type="hidden" name="csrf_token" value="{{CSRF}}">
       <button class="btn btn-primary btn-block" type="submit">+ New chat</button>

@@ -91,6 +91,7 @@ pub async fn index(
     let page = CHAT_HTML
         .replace("{{CSS}}", APP_CSS)
         .replace("{{TOPBAR}}", &topbar("Assistant", &email))
+        .replace("{{NAV}}", &crate::handlers::surface_nav("chat"))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{CONVERSATIONS}}", &sidebar)
         .replace("{{MAIN}}", &main);

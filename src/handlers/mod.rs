@@ -21,6 +21,30 @@ pub const LOGOUT_URL: &str = "https://id.w33d.xyz/_gw/auth/logout";
 /// The HOLDFAST shield glyph (small, for the app-bar brand lockup).
 pub const SHIELD_SVG: &str = r##"<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="hf-shield-sm" x1="8" y1="4" x2="40" y2="44" gradientUnits="userSpaceOnUse"><stop stop-color="#818CF8"/><stop offset="1" stop-color="#4F46E5"/></linearGradient></defs><path d="M24 4 8 9.5V22c0 11 7 17.4 16 21.5C33 39.4 40 33 40 22V9.5L24 4Z" fill="url(#hf-shield-sm)"/><rect x="20" y="19" width="8" height="13" rx="1" fill="#fff" fill-opacity="0.92"/><path d="M20 19v-2.5a4 4 0 0 1 8 0V19" stroke="#fff" stroke-width="2" stroke-opacity="0.92" fill="none"/></svg>"##;
 
+/// A subtle two-item pill nav letting the user move between the two surfaces of this single Relay
+/// console: Chat (`/`) and Flows (`/flows`). `active` is `"chat"` or `"flows"`; the active item is
+/// highlighted. Rendered on both surfaces; styled with the shared Odyssey kit tokens.
+pub fn surface_nav(active: &str) -> String {
+    let item = |href: &str, label: &str, key: &str| {
+        let cls = if active == key {
+            "surface-nav__item surface-nav__item--active"
+        } else {
+            "surface-nav__item"
+        };
+        let current = if active == key {
+            " aria-current=\"page\""
+        } else {
+            ""
+        };
+        format!("<a class=\"{cls}\" href=\"{href}\"{current}>{label}</a>")
+    };
+    format!(
+        "<nav class=\"surface-nav\" aria-label=\"Console surfaces\">{}{}</nav>",
+        item("/", "Chat", "chat"),
+        item("/flows", "Flows", "flows"),
+    )
+}
+
 /// Minimal HTML escaping for text/attribute interpolation (defense-in-depth on every field).
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;")

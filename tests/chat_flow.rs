@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use familiar::audit::AuditSink;
 use familiar::config::Config;
+use familiar::flows::store::InMemoryFlowStore;
 use familiar::ratelimit::RateLimiter;
 use familiar::store::InMemoryStore;
 use familiar::{app, AppState};
@@ -31,6 +32,7 @@ fn test_state() -> AppState {
     AppState {
         config: Arc::new(config),
         store: Arc::new(InMemoryStore::new()),
+        flows: Arc::new(InMemoryFlowStore::new()),
         rate,
         http: reqwest::Client::new(),
         audit: AuditSink::disabled(),
@@ -195,6 +197,7 @@ async fn per_user_rate_cap_trips() {
     let state = AppState {
         config: Arc::new(config),
         store: Arc::new(InMemoryStore::new()),
+        flows: Arc::new(InMemoryFlowStore::new()),
         rate,
         http: reqwest::Client::new(),
         audit: AuditSink::disabled(),

@@ -80,6 +80,20 @@ pub async fn complete(
     parse_reply(&text)
 }
 
+/// Single-prompt completion for the flow engine: wraps [`complete`] with one user message and
+/// flattens the typed error to a `String` (the engine records it as a degraded step). This is the
+/// only Relay seam the `/flows` route group uses — cascade's standalone single-prompt client is now
+/// this thin wrapper over Familiar's message-array [`complete`].
+pub async fn complete_prompt(
+    client: &reqwest::Client,
+    config: &Config,
+    prompt: &str,
+) -> Result<String, String> {
+    complete(client, config, &[ChatMessage::new("user", prompt)])
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Pull `choices[0].message.content` from an OpenAI-shaped completion body.
 fn parse_reply(body: &str) -> Result<String, RelayError> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|_| RelayError::Shape)?;
