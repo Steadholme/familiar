@@ -194,10 +194,35 @@ pub fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// A collision-free id with the given `prefix`: 12 CSPRNG bytes hex-encoded. Used for conversation
-/// + message row ids (so two messages minted in the same handler never share an id).
+/// Current wall-clock time in epoch nanoseconds (fits a `u64` for ~290 years). Backs the
+/// monotonic id prefix below.
+fn now_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_nanos() as u64
+}
+
+/// A collision-free, STRICTLY-MONOTONIC id with the given `prefix`: a fixed-width (zero-padded)
+/// creation-time component followed by 6 CSPRNG bytes. The time component is forced strictly
+/// increasing per process (an atomic high-water mark bumps it by 1 when the clock hasn't advanced),
+/// so `ORDER BY id` reflects insertion order even when two rows are minted within the same clock
+/// tick OR share the same second-granularity `created_at` — e.g. a user message and its assistant
+/// reply persisted back-to-back in one handler. The random suffix keeps ids unguessable + unique
+/// across a (rare) backwards clock step.
 pub fn new_id(prefix: &str) -> String {
-    let mut bytes = [0u8; 12];
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let wall = now_nanos();
+    let seq = LAST
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+            Some(if wall > last { wall } else { last + 1 })
+        })
+        .unwrap_or(wall);
+    let mut bytes = [0u8; 6];
     getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
-    format!("{prefix}_{}", hex::encode(bytes))
+    // No separator between the fixed-width seq and the random suffix: everything after the
+    // `{prefix}_` stays purely alphanumeric (matching the prior id shape), while the zero-padded
+    // seq still makes ids sort by creation order.
+    format!("{prefix}_{seq:020}{}", hex::encode(bytes))
 }
