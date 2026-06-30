@@ -1,0 +1,135 @@
+//! Server configuration, env-driven with working dev defaults.
+//!
+//! Every value keeps its dev default when the corresponding env var is unset/empty, so the
+//! in-memory dev path boots with NO configuration and NO database — exactly like inkwell/relay.
+//! Production overrides each via the environment. The Relay bearer key and the audit ingest token
+//! are resolved here but NEVER logged in plaintext.
+
+/// Default listen address (all interfaces, internal-only port 9200).
+pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:9200";
+
+/// Default Relay chat-completions endpoint (the in-network sovereign gateway).
+pub const DEFAULT_RELAY_URL: &str = "http://relay:9080/v1/chat/completions";
+
+/// Default model name to request from Relay. With no upstream configured Relay serves its
+/// deterministic `relay-stub`, so this default keeps the whole estate functional offline.
+pub const DEFAULT_RELAY_MODEL: &str = "relay-stub";
+
+/// Hard cap on how many conversations the sidebar renders for a user.
+pub const CONV_LIST_LIMIT: usize = 100;
+/// Hard cap on how many messages a single thread loads (and how much history is sent to Relay).
+pub const MSG_LIST_LIMIT: usize = 500;
+/// Max length of an auto-derived conversation title (from the first user message).
+pub const TITLE_MAX_CHARS: usize = 60;
+
+/// Default per-user rate-limit bucket capacity (burst) and refill rate (asks/second). A LIGHT cap
+/// — a conversational surface, not a batch API.
+pub const DEFAULT_RATE_CAPACITY: f64 = 12.0;
+pub const DEFAULT_RATE_REFILL_PER_SEC: f64 = 0.2;
+
+/// The concise HOLDFAST operator-assistant persona prepended to every conversation sent to Relay.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Familiar, the resident AI assistant for the \
+HOLDFAST sovereign infrastructure estate. You help operators run, reason about, and troubleshoot \
+the estate's internal services. Be concise, accurate, and security-aware; prefer plain answers \
+over speculation, and when you are unsure say so rather than inventing details. You run over a \
+sovereign, self-hosted model gateway — never claim to be any external provider's product. \
+Retrieval over estate content belongs to Grimoire; you are the conversational surface.";
+
+/// Runtime configuration. Cheap to clone; shared read-only behind `Arc`.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Listen address (`BIND_ADDR`).
+    pub bind_addr: String,
+    /// Relay chat-completions endpoint (`RELAY_URL`).
+    pub relay_url: String,
+    /// Bearer key sent to Relay (`FAMILIAR_RELAY_KEY`). Empty string when unset.
+    pub relay_key: String,
+    /// Model name requested from Relay (`RELAY_MODEL`).
+    pub relay_model: String,
+    /// The system-prompt persona (`FAMILIAR_SYSTEM_PROMPT` overrides the default).
+    pub system_prompt: String,
+    /// Per-user token-bucket capacity (`FAMILIAR_RATE_CAPACITY`).
+    pub rate_capacity: f64,
+    /// Per-user token-bucket refill rate, asks/second (`FAMILIAR_RATE_REFILL_PER_SEC`).
+    pub rate_refill_per_sec: f64,
+}
+
+impl Config {
+    /// Default development configuration (in-memory friendly, no database).
+    pub fn dev() -> Self {
+        Config {
+            bind_addr: DEFAULT_BIND_ADDR.to_string(),
+            relay_url: DEFAULT_RELAY_URL.to_string(),
+            relay_key: String::new(),
+            relay_model: DEFAULT_RELAY_MODEL.to_string(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            rate_capacity: DEFAULT_RATE_CAPACITY,
+            rate_refill_per_sec: DEFAULT_RATE_REFILL_PER_SEC,
+        }
+    }
+
+    /// Configuration with the dev defaults overridden by environment variables.
+    pub fn from_env() -> Self {
+        let mut config = Config::dev();
+        if let Some(v) = env_nonempty("BIND_ADDR") {
+            config.bind_addr = v;
+        }
+        if let Some(v) = env_nonempty("RELAY_URL").or_else(|| env_nonempty("FAMILIAR_RELAY_URL")) {
+            config.relay_url = v;
+        }
+        if let Some(v) = env_nonempty("FAMILIAR_RELAY_KEY") {
+            config.relay_key = v;
+        }
+        if let Some(v) = env_nonempty("RELAY_MODEL").or_else(|| env_nonempty("FAMILIAR_RELAY_MODEL"))
+        {
+            config.relay_model = v;
+        }
+        if let Some(v) = env_nonempty("FAMILIAR_SYSTEM_PROMPT") {
+            config.system_prompt = v;
+        }
+        if let Some(v) =
+            env_nonempty("FAMILIAR_RATE_CAPACITY").and_then(|v| v.parse::<f64>().ok())
+        {
+            if v > 0.0 {
+                config.rate_capacity = v;
+            }
+        }
+        if let Some(v) =
+            env_nonempty("FAMILIAR_RATE_REFILL_PER_SEC").and_then(|v| v.parse::<f64>().ok())
+        {
+            if v > 0.0 {
+                config.rate_refill_per_sec = v;
+            }
+        }
+        config
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::dev()
+    }
+}
+
+/// Read an env var, returning `None` when unset OR empty (empty never clobbers a default).
+pub fn env_nonempty(key: &str) -> Option<String> {
+    match std::env::var(key) {
+        Ok(v) if !v.is_empty() => Some(v),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_defaults_are_offline_friendly() {
+        let c = Config::dev();
+        assert_eq!(c.bind_addr, DEFAULT_BIND_ADDR);
+        assert_eq!(c.relay_url, DEFAULT_RELAY_URL);
+        assert!(c.relay_key.is_empty());
+        assert!(c.system_prompt.contains("Familiar"));
+        assert!(c.rate_capacity > 0.0);
+    }
+}

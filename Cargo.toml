@@ -1,0 +1,57 @@
+[package]
+name = "familiar"
+version = "0.1.0"
+edition = "2021"
+description = "Familiar — personal AI assistant over the sovereign LLM gateway for the HOLDFAST stack."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "familiar"
+path = "src/lib.rs"
+
+[[bin]]
+name = "familiar"
+path = "src/main.rs"
+
+[dependencies]
+# HTTP framework (shared with inkwell/relay/sanctum): State/Path/Query/Form extractors, the
+# server-rendered HTML chat surface, and typed JSON for the history endpoint.
+axum = "0.8"
+# Async runtime axum runs on. The Store trait is async: handlers `.await` it directly and
+# PgStore drives sqlx natively, so a worker thread is NEVER blocked (no sync-over-async bridge).
+# `rt-multi-thread` keeps the serving runtime parallel for concurrent reads; `net`/`io-util`/`time`
+# back the non-blocking Watchtower audit emitter (raw-TCP POST, copied verbatim from sanctum).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "time"] }
+# Erase the async Store trait methods so `Arc<dyn Store>` stays object-safe (the same seam as the
+# rest of the estate).
+async-trait = "0.1"
+# Deserialize the urlencoded compose form bodies; serialize the chat-completions request to Relay
+# and the JSON history response; serialize the audit events.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Ergonomic error/store enums -> branded HTML error page / JSON error envelope.
+thiserror = "2"
+# Structured logging.
+tracing = "0.1"
+tracing-subscriber = "0.3"
+# Markdown -> HTML for the assistant reply. We SANITIZE: raw HTML events are escaped to text and
+# link/image URLs are scheme-allowlisted, so no raw HTML / `javascript:` injection survives.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# Epoch -> UTC components for the message timestamps (std only — no extra C deps). Same crate the
+# rest of the estate pins.
+time = { version = "0.3", default-features = false, features = ["std"] }
+# CSPRNG bytes for the double-submit CSRF token + collision-free row ids. `getrandom` is a tiny
+# libc-backed shim and `hex` (already used by watchtower) encodes the bytes.
+getrandom = "0.2"
+hex = "0.4"
+# Call to Relay (the sovereign OpenAI-compatible gateway). rustls (NO OpenSSL), JSON helpers.
+# default-features off so no native-tls/openssl is dragged in — the binary stays glibc-only.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Portable PostgreSQL data layer. Runtime queries only (sqlx::query/Row) — NO compile-time macros,
+# so the build needs NO database. rustls TLS (no openssl). Standard SQL only, so the same
+# statements later run unchanged on FusionDB over pgwire.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
+
+[dev-dependencies]
+# ServiceExt::oneshot drives the Router in-process for the end-to-end tests (no port bind).
+tower = { version = "0.5", features = ["util"] }

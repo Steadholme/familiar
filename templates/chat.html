@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Familiar · HOLDFAST</title>
+  <style>{{CSS}}</style>
+</head>
+<body class="page-chat">
+{{TOPBAR}}
+<main class="chat">
+  <aside class="chat__sidebar">
+    <form class="newchat" method="post" action="/api/conversations">
+      <input type="hidden" name="csrf_token" value="{{CSRF}}">
+      <button class="btn btn-primary btn-block" type="submit">+ New chat</button>
+    </form>
+    <nav class="conv-list" aria-label="Conversations">
+      {{CONVERSATIONS}}
+    </nav>
+  </aside>
+  <section class="chat__main">
+    {{MAIN}}
+  </section>
+</main>
+</body>
+</html>

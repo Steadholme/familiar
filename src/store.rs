@@ -1,0 +1,408 @@
+//! Conversation + message storage.
+//!
+//! `Store` is a small async trait with an in-memory and a PostgreSQL implementation, mirroring the
+//! inkwell/relay seam: handlers depend only on the trait, so a FusionDB-backed store can drop in
+//! later. The PostgreSQL layer uses ONLY portable standard SQL (TEXT/BIGINT, PK/NOT NULL/DEFAULT,
+//! parameterized queries, CREATE INDEX) and runtime queries (no compile-time macros), so the build
+//! needs NO database and the same statements later run unchanged on FusionDB over pgwire.
+//!
+//! The methods are `async`: the axum handlers `.await` them directly on the serving runtime, and
+//! `PgStore` drives sqlx natively — there is NO `block_in_place` and NO sync-over-async bridge, so
+//! a DB round-trip never blocks a worker thread.
+
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use thiserror::Error;
+
+use crate::config::{CONV_LIST_LIMIT, MSG_LIST_LIMIT};
+
+/// A conversation (maps 1:1 to a `conversations` row).
+#[derive(Clone, Debug)]
+pub struct Conversation {
+    pub id: String,
+    pub user_sub: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A single message (maps 1:1 to a `messages` row). `role` is `user` | `assistant` | `system`.
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub id: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+/// Storage failure surfaced to the handler layer.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// A row with this id already exists (server ids are collision-free, so this is a backend bug).
+    #[error("id already exists: {0}")]
+    Conflict(String),
+    /// Backend I/O failure (mapped to a 500).
+    #[error("store error: {0}")]
+    Backend(String),
+}
+
+/// Pluggable conversation/message store.
+#[async_trait]
+pub trait Store: Send + Sync {
+    /// A user's conversations, most-recently-updated first, capped at [`CONV_LIST_LIMIT`].
+    async fn list_conversations(&self, user_sub: &str) -> Vec<Conversation>;
+    /// One conversation by id (ownership is enforced in the handler).
+    async fn get_conversation(&self, id: &str) -> Option<Conversation>;
+    /// Insert a new conversation.
+    async fn create_conversation(&self, conv: &Conversation) -> Result<(), StoreError>;
+    /// Update a conversation's title + `updated_at` (called after each turn).
+    async fn update_conversation(
+        &self,
+        id: &str,
+        title: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError>;
+    /// A conversation's messages, oldest-first, capped at [`MSG_LIST_LIMIT`].
+    async fn list_messages(&self, conversation_id: &str) -> Vec<Message>;
+    /// Append a message to a conversation.
+    async fn add_message(&self, message: &Message) -> Result<(), StoreError>;
+}
+
+// --------------------------------------------------------------------------------------
+// In-memory store (the default; keeps the whole service database-free for dev + tests).
+// --------------------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct InMemoryStore {
+    conversations: Mutex<Vec<Conversation>>,
+    messages: Mutex<Vec<Message>>,
+}
+
+impl InMemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl Store for InMemoryStore {
+    // The std `Mutex` is fine throughout: each critical section is fully synchronous (no `.await`
+    // inside), so a guard is never held across a yield point.
+    async fn list_conversations(&self, user_sub: &str) -> Vec<Conversation> {
+        let convs = self.conversations.lock().expect("conversations lock poisoned");
+        let mut v: Vec<Conversation> = convs
+            .iter()
+            .filter(|c| c.user_sub == user_sub)
+            .cloned()
+            .collect();
+        // Most-recently-updated first; ties broken by id so output is stable.
+        v.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        v.truncate(CONV_LIST_LIMIT);
+        v
+    }
+
+    async fn get_conversation(&self, id: &str) -> Option<Conversation> {
+        self.conversations
+            .lock()
+            .expect("conversations lock poisoned")
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+    }
+
+    async fn create_conversation(&self, conv: &Conversation) -> Result<(), StoreError> {
+        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        if convs.iter().any(|c| c.id == conv.id) {
+            return Err(StoreError::Conflict(conv.id.clone()));
+        }
+        convs.push(conv.clone());
+        Ok(())
+    }
+
+    async fn update_conversation(
+        &self,
+        id: &str,
+        title: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        match convs.iter_mut().find(|c| c.id == id) {
+            Some(existing) => {
+                existing.title = title.to_string();
+                existing.updated_at = updated_at;
+                Ok(())
+            }
+            None => Err(StoreError::Backend(format!("no conversation with id {id}"))),
+        }
+    }
+
+    async fn list_messages(&self, conversation_id: &str) -> Vec<Message> {
+        let msgs = self.messages.lock().expect("messages lock poisoned");
+        let mut v: Vec<Message> = msgs
+            .iter()
+            .filter(|m| m.conversation_id == conversation_id)
+            .cloned()
+            .collect();
+        // Oldest-first; ties broken by id so output is stable.
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        v.truncate(MSG_LIST_LIMIT);
+        v
+    }
+
+    async fn add_message(&self, message: &Message) -> Result<(), StoreError> {
+        let mut msgs = self.messages.lock().expect("messages lock poisoned");
+        if msgs.iter().any(|m| m.id == message.id) {
+            return Err(StoreError::Conflict(message.id.clone()));
+        }
+        msgs.push(message.clone());
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------------------------------------
+// PostgreSQL-backed store (portable: standard SQL, runtime queries, no macros).
+// --------------------------------------------------------------------------------------
+//
+// Selected at runtime by `FAMILIAR_STORE=postgres`. Each method drives sqlx natively and the
+// handlers `.await` it on the serving runtime — NO `block_in_place`, NO sync-over-async.
+
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::Row;
+
+/// PostgreSQL-backed [`Store`]. Holds just a `PgPool`.
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    /// Open a pooled connection. Async; call from within a Tokio runtime.
+    pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(database_url)
+            .await?;
+        Ok(Self::from_pool(pool))
+    }
+
+    /// Construct from an existing pool (used by tests that share a pool).
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Idempotent, portable migration. Standard SQL only — safe to run on every startup.
+    pub async fn migrate(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS conversations (\
+                 id TEXT PRIMARY KEY, \
+                 user_sub TEXT NOT NULL, \
+                 title TEXT NOT NULL DEFAULT 'New chat', \
+                 created_at BIGINT NOT NULL, \
+                 updated_at BIGINT NOT NULL\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_user_updated \
+             ON conversations (user_sub, updated_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS messages (\
+                 id TEXT PRIMARY KEY, \
+                 conversation_id TEXT NOT NULL, \
+                 role TEXT NOT NULL, \
+                 content TEXT NOT NULL, \
+                 created_at BIGINT NOT NULL\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_messages_conv_created \
+             ON messages (conversation_id, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn conv_from_row(row: &sqlx::postgres::PgRow) -> Result<Conversation, sqlx::Error> {
+        Ok(Conversation {
+            id: row.try_get("id")?,
+            user_sub: row.try_get("user_sub")?,
+            title: row.try_get("title")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
+    fn msg_from_row(row: &sqlx::postgres::PgRow) -> Result<Message, sqlx::Error> {
+        Ok(Message {
+            id: row.try_get("id")?,
+            conversation_id: row.try_get("conversation_id")?,
+            role: row.try_get("role")?,
+            content: row.try_get("content")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+
+    async fn list_conversations_async(
+        &self,
+        user_sub: &str,
+    ) -> Result<Vec<Conversation>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, user_sub, title, created_at, updated_at FROM conversations \
+             WHERE user_sub = $1 ORDER BY updated_at DESC, id DESC LIMIT $2",
+        )
+        .bind(user_sub)
+        .bind(CONV_LIST_LIMIT as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::conv_from_row).collect()
+    }
+
+    async fn get_conversation_async(&self, id: &str) -> Result<Option<Conversation>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT id, user_sub, title, created_at, updated_at FROM conversations WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some(Self::conv_from_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn create_conversation_async(&self, c: &Conversation) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO conversations (id, user_sub, title, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&c.id)
+        .bind(&c.user_sub)
+        .bind(&c.title)
+        .bind(c.created_at)
+        .bind(c.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn update_conversation_async(
+        &self,
+        id: &str,
+        title: &str,
+        updated_at: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE conversations SET title = $1, updated_at = $2 WHERE id = $3")
+            .bind(title)
+            .bind(updated_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_messages_async(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<Message>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, conversation_id, role, content, created_at FROM messages \
+             WHERE conversation_id = $1 ORDER BY created_at ASC, id ASC LIMIT $2",
+        )
+        .bind(conversation_id)
+        .bind(MSG_LIST_LIMIT as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::msg_from_row).collect()
+    }
+
+    async fn add_message_async(&self, m: &Message) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO messages (id, conversation_id, role, content, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&m.id)
+        .bind(&m.conversation_id)
+        .bind(&m.role)
+        .bind(&m.content)
+        .bind(m.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// True when a sqlx error is a UNIQUE/PK violation (Postgres SQLSTATE 23505).
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+#[async_trait]
+impl Store for PgStore {
+    async fn list_conversations(&self, user_sub: &str) -> Vec<Conversation> {
+        self.list_conversations_async(user_sub)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "pg list_conversations failed");
+                Vec::new()
+            })
+    }
+
+    async fn get_conversation(&self, id: &str) -> Option<Conversation> {
+        self.get_conversation_async(id).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "pg get_conversation failed");
+            None
+        })
+    }
+
+    async fn create_conversation(&self, conv: &Conversation) -> Result<(), StoreError> {
+        self.create_conversation_async(conv).await.map_err(|e| {
+            if is_unique_violation(&e) {
+                StoreError::Conflict(conv.id.clone())
+            } else {
+                StoreError::Backend(e.to_string())
+            }
+        })
+    }
+
+    async fn update_conversation(
+        &self,
+        id: &str,
+        title: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        self.update_conversation_async(id, title, updated_at)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn list_messages(&self, conversation_id: &str) -> Vec<Message> {
+        self.list_messages_async(conversation_id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "pg list_messages failed");
+                Vec::new()
+            })
+    }
+
+    async fn add_message(&self, message: &Message) -> Result<(), StoreError> {
+        self.add_message_async(message).await.map_err(|e| {
+            if is_unique_violation(&e) {
+                StoreError::Conflict(message.id.clone())
+            } else {
+                StoreError::Backend(e.to_string())
+            }
+        })
+    }
+}

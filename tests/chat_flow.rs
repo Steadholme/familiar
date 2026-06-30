@@ -1,0 +1,292 @@
+//! End-to-end HTTP flow over the in-memory store (NO database, NO live Relay).
+//!
+//! Drives the real `app` router via `tower::oneshot`, exactly like the rest of the estate. The
+//! Relay endpoint is pointed at a dead local port so `relay::complete` fails fast and the handler
+//! exercises its graceful "assistant unavailable" degrade path (NEVER a 500). Covers: health, the
+//! SSO/CSRF guards, new-chat, the message round-trip, ownership isolation, the JSON history
+//! endpoint, and reply sanitization.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use familiar::audit::AuditSink;
+use familiar::config::Config;
+use familiar::ratelimit::RateLimiter;
+use familiar::store::InMemoryStore;
+use familiar::{app, AppState};
+use tower::ServiceExt;
+
+const CSRF: &str = "tok_csrf_for_tests";
+
+/// State whose Relay URL points at a dead local port: every call fails fast (connection refused),
+/// so the message handler always takes its graceful degrade path.
+fn test_state() -> AppState {
+    let mut config = Config::dev();
+    config.relay_url = "http://127.0.0.1:1/v1/chat/completions".to_string();
+    let rate = Arc::new(RateLimiter::new(
+        config.rate_capacity,
+        config.rate_refill_per_sec,
+    ));
+    AppState {
+        config: Arc::new(config),
+        store: Arc::new(InMemoryStore::new()),
+        rate,
+        http: reqwest::Client::new(),
+        audit: AuditSink::disabled(),
+    }
+}
+
+#[tokio::test]
+async fn full_chat_flow_in_memory() {
+    let state = test_state();
+
+    // --- health ------------------------------------------------------------
+    let (status, _) = call(&state, get("/healthz")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // --- GET / without identity -> 401 -------------------------------------
+    let (status, _) = call(&state, get("/")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no X-Auth -> 401");
+
+    // --- GET / with identity: empty state ----------------------------------
+    let (status, body) = call(&state, get_auth("/", "u_alice", "alice@hf")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Start a new chat"), "empty-state CTA");
+
+    // --- POST new chat without CSRF -> 401 ---------------------------------
+    let body = form(&[("csrf_token", "WRONG")]);
+    let (status, _) = call(
+        &state,
+        post_csrf("/api/conversations", &body, Some(("u_alice", "alice@hf"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "CSRF mismatch -> 401");
+
+    // --- create a conversation ---------------------------------------------
+    let body = form(&[("csrf_token", CSRF)]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf(
+            "/api/conversations",
+            &body,
+            Some(("u_alice", "alice@hf")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(location.starts_with("/?c=conv_"), "redirect to new chat");
+    let conv_id = location.trim_start_matches("/?c=").to_string();
+
+    // --- send a message: stored, Relay down -> graceful note ---------------
+    let msg = "Tell me about the estate. <script>alert(1)</script>";
+    let body = form(&[("content", msg), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages"),
+            &body,
+            Some(("u_alice", "alice@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // --- the thread now renders the user turn + the unavailable note -------
+    let (status, body) = call(&state, get_auth(&location, "u_alice", "alice@hf")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Tell me about the estate."), "user turn shown");
+    assert!(
+        body.contains("temporarily unavailable"),
+        "graceful note persisted + rendered when Relay is down"
+    );
+    assert!(!body.contains("<script>alert(1)"), "user content escaped");
+    assert!(body.contains("&lt;script&gt;"), "shown as escaped text");
+    // Auto-titled from the first user turn (no longer the default).
+    assert!(body.contains("Tell me about the estate"));
+
+    // --- JSON history -------------------------------------------------------
+    let (status, body) = call(
+        &state,
+        get_auth(&format!("/api/conversations/{conv_id}"), "u_alice", "alice@hf"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["id"], conv_id);
+    let messages = v["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "user + assistant persisted");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+
+    // --- ownership isolation: another user can't see or post --------------
+    let (status, _) = call(
+        &state,
+        get_auth(&format!("/api/conversations/{conv_id}"), "u_mallory", "m@hf"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "non-owner sees 404 (no leak)");
+
+    let body = form(&[("content", "hijack"), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages"),
+            &body,
+            Some(("u_mallory", "m@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "non-owner cannot post");
+}
+
+#[tokio::test]
+async fn empty_message_is_rejected() {
+    let state = test_state();
+
+    // Open a chat.
+    let body = form(&[("csrf_token", CSRF)]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf(
+            "/api/conversations",
+            &body,
+            Some(("u_bob", "bob@hf")),
+        ))
+        .await
+        .unwrap();
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let conv_id = location.trim_start_matches("/?c=").to_string();
+
+    // Blank content -> 400.
+    let body = form(&[("content", "   "), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages"),
+            &body,
+            Some(("u_bob", "bob@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn per_user_rate_cap_trips() {
+    // A tiny bucket: capacity 2, no refill. Build state with that cap.
+    let mut config = Config::dev();
+    config.relay_url = "http://127.0.0.1:1/v1/chat/completions".to_string();
+    config.rate_capacity = 2.0;
+    config.rate_refill_per_sec = 0.0;
+    let rate = Arc::new(RateLimiter::new(
+        config.rate_capacity,
+        config.rate_refill_per_sec,
+    ));
+    let state = AppState {
+        config: Arc::new(config),
+        store: Arc::new(InMemoryStore::new()),
+        rate,
+        http: reqwest::Client::new(),
+        audit: AuditSink::disabled(),
+    };
+
+    // Open a chat.
+    let body = form(&[("csrf_token", CSRF)]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf("/api/conversations", &body, Some(("u_c", "c@hf"))))
+        .await
+        .unwrap();
+    let conv_id = resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .trim_start_matches("/?c=")
+        .to_string();
+
+    let send = || {
+        let body = form(&[("content", "hi"), ("csrf_token", CSRF)]);
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages"),
+            &body,
+            Some(("u_c", "c@hf")),
+        )
+    };
+
+    let (s1, _) = call(&state, send()).await;
+    let (s2, _) = call(&state, send()).await;
+    let (s3, _) = call(&state, send()).await;
+    assert_eq!(s1, StatusCode::SEE_OTHER);
+    assert_eq!(s2, StatusCode::SEE_OTHER);
+    assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS, "third ask trips the cap");
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+async fn call(state: &AppState, req: Request<Body>) -> (StatusCode, String) {
+    let resp = app(state.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn get(uri: &str) -> Request<Body> {
+    Request::builder().uri(uri).body(Body::empty()).unwrap()
+}
+
+fn get_auth(uri: &str, sub: &str, email: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header("x-auth-subject", sub)
+        .header("x-auth-email", email)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Build a urlencoded POST carrying the test CSRF cookie + (optionally) gateway identity.
+fn post_csrf(uri: &str, body: &str, ident: Option<(&str, &str)>) -> Request<Body> {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, format!("__Host-csrf={CSRF}"));
+    if let Some((sub, email)) = ident {
+        b = b.header("x-auth-subject", sub).header("x-auth-email", email);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Minimal application/x-www-form-urlencoded value encoder.
+fn enc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b' ' => o.push('+'),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
