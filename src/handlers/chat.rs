@@ -8,12 +8,15 @@
 //! gateway-injected subject; a non-owner sees a 404 (no existence leak). Relay being down NEVER
 //! 500s — the user sees a graceful "assistant unavailable" note that is also persisted in-thread.
 
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Form, Json};
 use serde::Deserialize;
 use serde_json::json;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::actions::{self, SiblingLinks};
 use crate::audit::AuditEvent;
@@ -27,9 +30,16 @@ use crate::{markdown, new_id, now_secs, AppState};
 
 const CHAT_HTML: &str = include_str!("../../templates/chat.html");
 
+/// Progressive-enhancement client that streams the assistant reply over SSE and degrades to the
+/// native one-shot POST. Inlined into the page (no separate static route), mirroring `APP_CSS`.
+const CHAT_JS: &str = include_str!("../../static/chat.js");
+
 /// The graceful note shown (and persisted) when Relay is unreachable / errors. Markdown italic.
 const UNAVAILABLE_NOTE: &str = "_Familiar is temporarily unavailable — the model gateway did not \
 respond. Your message was saved; please try again._";
+
+/// Per-chunk pacing for the SSE token stream — small enough to feel live, not so small it floods.
+const STREAM_CHUNK_DELAY: Duration = Duration::from_millis(15);
 
 /// `GET /` query: `c` selects the active conversation (defaults to the most recent).
 #[derive(Debug, Deserialize)]
@@ -112,7 +122,8 @@ pub async fn index(
         .replace("{{NAV}}", &crate::handlers::surface_nav("chat"))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{CONVERSATIONS}}", &sidebar)
-        .replace("{{MAIN}}", &main);
+        .replace("{{MAIN}}", &main)
+        .replace("{{SCRIPT}}", CHAT_JS);
 
     Ok(html_with_cookie(page, set_cookie))
 }
@@ -204,7 +215,7 @@ pub async fn post_message(
     //     We draft the content, build a prefilled sibling deep link, persist the proposal, and
     //     narrate it — the user confirms + commits in the real app through the gateway.
     if let Some(intent) = actions::route_intent(&content) {
-        let reply_at = propose_action(&state, &sub, &conv, &intent).await?;
+        let (reply_at, _narration) = propose_action(&state, &sub, &conv, &intent).await?;
         let title = fresh_title(&conv, &content);
         state
             .store
@@ -215,7 +226,7 @@ pub async fn post_message(
 
     // 2-4. ask Relay over the full history (incl. the just-stored user turn) and persist the
     //       assistant turn. Any Relay failure degrades to the persisted note — never a 500.
-    let (ok, reply_at) = generate_reply(&state, &conv.id).await?;
+    let (ok, reply_at, _reply) = generate_reply(&state, &conv.id).await?;
 
     // 5. keep the conversation fresh + auto-title it from the first user turn.
     let title = fresh_title(&conv, &content);
@@ -233,6 +244,149 @@ pub async fn post_message(
     ));
 
     Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/stream — send a message, stream the reply (SSE)
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/stream` — the progressive-enhancement twin of [`post_message`]:
+/// same guards (SSO, double-submit CSRF, owner-scope 404, rate cap, intent routing) and the SAME
+/// persistence (the user turn and the assistant turn are stored EXACTLY as the one-shot path), but
+/// the response is a `text/event-stream` that replays the assistant reply to the browser
+/// token-by-token. The chat UI JS consumes it; a non-JS client (or any pre-commit failure) falls
+/// back to [`post_message`].
+///
+/// STREAMING NOTE: Relay's [`relay::complete`] is one-shot (`stream:false`), so the reply is
+/// computed AND persisted in full BEFORE we start streaming; [`sse_response`] then re-chunks that
+/// final text into token events. Persisting first means an interrupted stream never loses history.
+/// If Relay later exposes a native token stream, only [`sse_response`]'s producer changes — the
+/// stored-history and browser wire contracts stay identical.
+pub async fn stream_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<MessageForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+
+    // Ownership: a non-owner (or unknown id) gets a 404 — no existence leak (mirrors post_message).
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let content = form.content.trim().to_string();
+    if content.is_empty() {
+        return Err(AppError::InvalidRequest("message is required".to_string()));
+    }
+
+    // Same light per-user rate cap as the one-shot send path (both hit Relay).
+    if !state.rate.allow(&sub) {
+        state.audit.emit(AuditEvent::warning(
+            "familiar.rate_limited",
+            &sub,
+            &conv.id,
+            "per-user ask bucket empty",
+        ));
+        return Err(AppError::TooManyRequests(
+            "you're sending messages too fast — wait a moment and retry".to_string(),
+        ));
+    }
+
+    // 1. persist the user turn (identical to post_message).
+    let now = now_secs();
+    state
+        .store
+        .add_message(&Message {
+            id: new_id("msg"),
+            conversation_id: conv.id.clone(),
+            role: "user".to_string(),
+            content: content.clone(),
+            created_at: now,
+        })
+        .await?;
+
+    // 1b. deterministic intent routing: an action message is PROPOSED, not chatted. We persist the
+    //     proposal + narration exactly as the one-shot path, then STREAM the narration; on `done`
+    //     the client reloads and the interactive confirm card renders server-side.
+    if let Some(intent) = actions::route_intent(&content) {
+        let (reply_at, narration) = propose_action(&state, &sub, &conv, &intent).await?;
+        let title = fresh_title(&conv, &content);
+        state
+            .store
+            .update_conversation(&conv.id, &title, reply_at)
+            .await?;
+        return Ok(sse_response(narration, conv.id));
+    }
+
+    // 2-4. ask Relay + persist the assistant turn (never a 500 — degrades to the note), then stream
+    //       the persisted reply.
+    let (ok, reply_at, reply) = generate_reply(&state, &conv.id).await?;
+
+    // 5. keep the conversation fresh + auto-title it from the first user turn.
+    let title = fresh_title(&conv, &content);
+    state
+        .store
+        .update_conversation(&conv.id, &title, reply_at)
+        .await?;
+
+    // 6. audit (no prompt/reply content rides the event — only length + outcome + transport).
+    state.audit.emit(AuditEvent::info(
+        "familiar.ask",
+        &sub,
+        &conv.id,
+        &format!(
+            "chars={} relay={} mode=stream",
+            content.chars().count(),
+            if ok { "ok" } else { "unavailable" }
+        ),
+    ));
+
+    Ok(sse_response(reply, conv.id))
+}
+
+/// Split the final reply into word-sized chunks for the token stream. `split_inclusive` keeps each
+/// trailing space, so concatenating every emitted chunk reproduces `reply` byte-for-byte on the
+/// client (before it reloads to the server-sanitized markdown render).
+fn chunk_reply(reply: &str) -> Vec<String> {
+    reply.split_inclusive(' ').map(str::to_string).collect()
+}
+
+/// Build the `text/event-stream` response that replays `reply` as a sequence of
+/// `data: {"t":"<chunk>"}` token events, terminated by a `data: {"done":true,"c":"<id>"}` event
+/// telling the client to reload the canonical thread (`/?c={id}`). Payloads are JSON so embedded
+/// newlines/quotes in the reply survive the SSE framing intact.
+///
+/// The reply is ALREADY persisted before this runs, so a mid-stream client disconnect drops the
+/// producer task (the `send` errors) and loses NOTHING from history.
+fn sse_response(reply: String, conv_id: String) -> Response {
+    use axum::body::{Body, Bytes};
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(32);
+    tokio::spawn(async move {
+        for chunk in chunk_reply(&reply) {
+            let frame = format!("data: {}\n\n", json!({ "t": chunk }));
+            if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                return; // client gone — persistence already happened, nothing to unwind
+            }
+            tokio::time::sleep(STREAM_CHUNK_DELAY).await;
+        }
+        let done = format!("data: {}\n\n", json!({ "done": true, "c": conv_id }));
+        let _ = tx.send(Ok(Bytes::from(done))).await;
+    });
+
+    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    // Defeat proxy response buffering so events reach the browser as they are produced.
+    h.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 /// Auto-title a still-default conversation from its first user turn; otherwise keep the title.
@@ -262,7 +416,7 @@ async fn propose_action(
     sub: &str,
     conv: &Conversation,
     intent: &actions::Intent,
-) -> Result<i64, AppError> {
+) -> Result<(i64, String), AppError> {
     // Draft the body via Relay (single-shot); degrade to the deterministic fallback on failure.
     let model_text = relay::complete_prompt(&state.http, &state.config, &actions::draft_prompt(intent))
         .await
@@ -308,7 +462,7 @@ async fn propose_action(
             id: new_id("msg"),
             conversation_id: conv.id.clone(),
             role: "assistant".to_string(),
-            content: narration,
+            content: narration.clone(),
             created_at: reply_at,
         })
         .await?;
@@ -320,7 +474,7 @@ async fn propose_action(
         &format!("kind={}", draft.kind.as_str()),
     ));
 
-    Ok(reply_at)
+    Ok((reply_at, narration))
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +517,7 @@ pub async fn regenerate_message(
         _ => return Err(AppError::InvalidRequest("nothing to regenerate".to_string())),
     }
 
-    let (ok, reply_at) = generate_reply(&state, &conv.id).await?;
+    let (ok, reply_at, _reply) = generate_reply(&state, &conv.id).await?;
     state
         .store
         .update_conversation(&conv.id, &conv.title, reply_at)
@@ -544,9 +698,10 @@ pub async fn conversation_json(
 
 /// Build the Relay request from the persona system prompt + the conversation's current history,
 /// ask Relay, and persist the assistant turn. Any Relay failure degrades to the persisted
-/// unavailable note — never a 500. Returns `(relay_ok, reply_created_at)` so the caller can refresh
-/// `updated_at`. Shared by the send and regenerate paths.
-async fn generate_reply(state: &AppState, conv_id: &str) -> Result<(bool, i64), AppError> {
+/// unavailable note — never a 500. Returns `(relay_ok, reply_created_at, reply_text)` so the caller
+/// can refresh `updated_at` AND replay the (already-persisted) reply over SSE. Shared by the send,
+/// regenerate, and stream paths.
+async fn generate_reply(state: &AppState, conv_id: &str) -> Result<(bool, i64, String), AppError> {
     let history = state.store.list_messages(conv_id).await;
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(ChatMessage::new("system", state.config.system_prompt.clone()));
@@ -569,11 +724,11 @@ async fn generate_reply(state: &AppState, conv_id: &str) -> Result<(bool, i64), 
             id: new_id("msg"),
             conversation_id: conv_id.to_string(),
             role: "assistant".to_string(),
-            content: reply,
+            content: reply.clone(),
             created_at: reply_at,
         })
         .await?;
-    Ok((ok, reply_at))
+    Ok((ok, reply_at, reply))
 }
 
 /// Fetch a conversation that `sub` owns, or a `NotFound` (covering both unknown ids and non-owners

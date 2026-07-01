@@ -14,6 +14,7 @@
 //! - `GET  /`                                   chat UI: sidebar + active thread + composer
 //! - `POST /api/conversations`                  new chat (CSRF) -> 303 to `/?c={id}`
 //! - `POST /api/conversations/{id}/messages`    send a message (CSRF): store, call Relay, store reply
+//! - `POST /api/conversations/{id}/stream`      send a message (CSRF): store + call Relay, stream the reply (SSE)
 //! - `POST /api/conversations/{id}/regenerate`  drop the last assistant turn + re-ask Relay (CSRF)
 //! - `POST /api/conversations/{id}/rename`       rename a conversation (CSRF)
 //! - `POST /api/conversations/{id}/delete`       delete a conversation + its messages (CSRF, owner)
@@ -71,6 +72,12 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/messages",
             post(handlers::chat::post_message),
+        )
+        // Progressive-enhancement twin of `messages`: same guards + persistence, but streams the
+        // assistant reply back as `text/event-stream` (the UI JS consumes it; non-JS uses `messages`).
+        .route(
+            "/api/conversations/{id}/stream",
+            post(handlers::chat::stream_message),
         )
         .route(
             "/api/conversations/{id}/regenerate",

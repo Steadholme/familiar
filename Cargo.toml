@@ -25,6 +25,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net",
 # Erase the async Store trait methods so `Arc<dyn Store>` stays object-safe (the same seam as the
 # rest of the estate).
 async-trait = "0.1"
+# Adapt a `tokio::mpsc::Receiver` into a `Stream` so `axum::body::Body::from_stream` can serve the
+# SSE token stream. Tokio-family, no extra runtime; `ReceiverStream` needs no feature flags.
+tokio-stream = "0.1"
 # Deserialize the urlencoded compose form bodies; serialize the chat-completions request to Relay
 # and the JSON history response; serialize the audit events.
 serde = { version = "1", features = ["derive"] }
