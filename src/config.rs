@@ -14,6 +14,12 @@ pub const DEFAULT_PUBLIC_BASE_URL: &str = "https://ami.w33d.xyz";
 /// Default Relay chat-completions endpoint (the in-network sovereign gateway).
 pub const DEFAULT_RELAY_URL: &str = "http://relay:9080/v1/chat/completions";
 
+/// Default sibling compose base URLs the action deep-links point at (public, gateway-fronted). The
+/// action tools NEVER POST to these; they build a prefilled compose link the user opens themselves.
+pub const DEFAULT_BLOG_BASE_URL: &str = "https://blog.w33d.xyz";
+pub const DEFAULT_CAL_BASE_URL: &str = "https://cal.w33d.xyz";
+pub const DEFAULT_MAIL_BASE_URL: &str = "https://mail.w33d.xyz";
+
 /// Default model name to request from Relay. With no upstream configured Relay serves its
 /// deterministic `relay-stub`, so this default keeps the whole estate functional offline.
 pub const DEFAULT_RELAY_MODEL: &str = "relay-stub";
@@ -24,6 +30,8 @@ pub const CONV_LIST_LIMIT: usize = 100;
 pub const MSG_LIST_LIMIT: usize = 500;
 /// Max length of an auto-derived conversation title (from the first user message).
 pub const TITLE_MAX_CHARS: usize = 60;
+/// Hard cap on how many proposed actions a single thread loads.
+pub const ACTION_LIST_LIMIT: usize = 100;
 
 /// Default per-user rate-limit bucket capacity (burst) and refill rate (asks/second). A LIGHT cap
 /// — a conversational surface, not a batch API.
@@ -58,6 +66,12 @@ pub struct Config {
     pub rate_capacity: f64,
     /// Per-user token-bucket refill rate, asks/second (`FAMILIAR_RATE_REFILL_PER_SEC`).
     pub rate_refill_per_sec: f64,
+    /// Blog (inkwell) compose base URL for action deep-links (`BLOG_BASE_URL`).
+    pub blog_base_url: String,
+    /// Calendar (almanac) compose base URL for action deep-links (`CAL_BASE_URL`).
+    pub cal_base_url: String,
+    /// Mail (corvid) compose base URL for action deep-links (`MAIL_BASE_URL`).
+    pub mail_base_url: String,
 }
 
 impl Config {
@@ -72,6 +86,9 @@ impl Config {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             rate_capacity: DEFAULT_RATE_CAPACITY,
             rate_refill_per_sec: DEFAULT_RATE_REFILL_PER_SEC,
+            blog_base_url: DEFAULT_BLOG_BASE_URL.to_string(),
+            cal_base_url: DEFAULT_CAL_BASE_URL.to_string(),
+            mail_base_url: DEFAULT_MAIL_BASE_URL.to_string(),
         }
     }
 
@@ -110,6 +127,17 @@ impl Config {
             if v > 0.0 {
                 config.rate_refill_per_sec = v;
             }
+        }
+        // Sibling compose bases: trailing slashes trimmed so the appended `/new`/`/compose` paths
+        // stay clean.
+        if let Some(v) = env_nonempty("BLOG_BASE_URL") {
+            config.blog_base_url = v.trim_end_matches('/').to_string();
+        }
+        if let Some(v) = env_nonempty("CAL_BASE_URL") {
+            config.cal_base_url = v.trim_end_matches('/').to_string();
+        }
+        if let Some(v) = env_nonempty("MAIL_BASE_URL") {
+            config.mail_base_url = v.trim_end_matches('/').to_string();
         }
         config
     }

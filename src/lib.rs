@@ -18,7 +18,10 @@
 //! - `POST /api/conversations/{id}/rename`       rename a conversation (CSRF)
 //! - `POST /api/conversations/{id}/delete`       delete a conversation + its messages (CSRF, owner)
 //! - `GET  /api/conversations/{id}`             JSON history of one conversation
+//! - `POST /api/conversations/{id}/actions/{aid}/confirm`  record + open a proposed action's deep link (CSRF)
+//! - `POST /api/conversations/{id}/actions/{aid}/dismiss`  discard a proposed action (CSRF)
 
+pub mod actions;
 pub mod audit;
 pub mod auth;
 pub mod config;
@@ -80,6 +83,17 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/delete",
             post(handlers::chat::delete_conversation),
+        )
+        // Confirm-before-commit: record the user's decision on a proposed action, then bounce to
+        // the sibling compose deep link (confirm) or back to the thread (dismiss). Both are local
+        // CSRF-guarded writes; NEITHER POSTs to a sibling.
+        .route(
+            "/api/conversations/{id}/actions/{action_id}/confirm",
+            post(handlers::chat::confirm_action),
+        )
+        .route(
+            "/api/conversations/{id}/actions/{action_id}/dismiss",
+            post(handlers::chat::dismiss_action),
         )
         // --- /flows route group: flows + runs (the cascade step-DSL engine) --
         .route("/flows", get(flows::handlers::console::index))

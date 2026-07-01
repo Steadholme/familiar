@@ -15,7 +15,12 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::config::{CONV_LIST_LIMIT, MSG_LIST_LIMIT};
+use crate::config::{ACTION_LIST_LIMIT, CONV_LIST_LIMIT, MSG_LIST_LIMIT};
+
+/// Action status constants (kept here so the handlers and store agree).
+pub const ACTION_PROPOSED: &str = "proposed";
+pub const ACTION_CONFIRMED: &str = "confirmed";
+pub const ACTION_DISMISSED: &str = "dismissed";
 
 /// A conversation (maps 1:1 to a `conversations` row).
 #[derive(Clone, Debug)]
@@ -34,6 +39,28 @@ pub struct Message {
     pub conversation_id: String,
     pub role: String,
     pub content: String,
+    pub created_at: i64,
+}
+
+/// A proposed action drafted by the assistant and awaiting the user's confirm/dismiss (maps 1:1 to
+/// an `actions` row). It carries the drafted content plus the prefilled sibling deep link; Familiar
+/// NEVER commits it — the user opens `deep_link` and commits in the real app through the gateway.
+#[derive(Clone, Debug)]
+pub struct ProposedAction {
+    pub id: String,
+    pub conversation_id: String,
+    /// `blog` | `schedule` | `mail` (see [`crate::actions::ActionKind`]).
+    pub kind: String,
+    /// Blog title / event title / mail subject.
+    pub title: String,
+    /// Drafted body (markdown/text).
+    pub body: String,
+    /// Kind-specific extra: the schedule time phrase or the mail recipient (empty otherwise).
+    pub extra: String,
+    /// The prefilled sibling compose URL (the deep link).
+    pub deep_link: String,
+    /// `proposed` | `confirmed` | `dismissed`.
+    pub status: String,
     pub created_at: i64,
 }
 
@@ -74,6 +101,16 @@ pub trait Store: Send + Sync {
     /// Delete a single message by id (used to drop the trailing assistant turn before a regenerate).
     /// Idempotent: deleting an unknown id is a no-op success.
     async fn delete_message(&self, id: &str) -> Result<(), StoreError>;
+
+    // --- proposed actions (confirm-before-commit) ----------------------------
+    /// Persist a proposed action on a conversation.
+    async fn add_action(&self, action: &ProposedAction) -> Result<(), StoreError>;
+    /// A conversation's proposed actions, oldest-first, capped at [`ACTION_LIST_LIMIT`].
+    async fn list_actions(&self, conversation_id: &str) -> Vec<ProposedAction>;
+    /// One proposed action by id (ownership is enforced via its conversation in the handler).
+    async fn get_action(&self, id: &str) -> Option<ProposedAction>;
+    /// Set a proposed action's status (`confirmed` / `dismissed`).
+    async fn set_action_status(&self, id: &str, status: &str) -> Result<(), StoreError>;
 }
 
 // --------------------------------------------------------------------------------------
@@ -84,6 +121,7 @@ pub trait Store: Send + Sync {
 pub struct InMemoryStore {
     conversations: Mutex<Vec<Conversation>>,
     messages: Mutex<Vec<Message>>,
+    actions: Mutex<Vec<ProposedAction>>,
 }
 
 impl InMemoryStore {
@@ -157,6 +195,10 @@ impl Store for InMemoryStore {
             .lock()
             .expect("messages lock poisoned")
             .retain(|m| m.conversation_id != id);
+        self.actions
+            .lock()
+            .expect("actions lock poisoned")
+            .retain(|a| a.conversation_id != id);
         Ok(())
     }
 
@@ -188,6 +230,48 @@ impl Store for InMemoryStore {
             .expect("messages lock poisoned")
             .retain(|m| m.id != id);
         Ok(())
+    }
+
+    async fn add_action(&self, action: &ProposedAction) -> Result<(), StoreError> {
+        let mut actions = self.actions.lock().expect("actions lock poisoned");
+        if actions.iter().any(|a| a.id == action.id) {
+            return Err(StoreError::Conflict(action.id.clone()));
+        }
+        actions.push(action.clone());
+        Ok(())
+    }
+
+    async fn list_actions(&self, conversation_id: &str) -> Vec<ProposedAction> {
+        let actions = self.actions.lock().expect("actions lock poisoned");
+        let mut v: Vec<ProposedAction> = actions
+            .iter()
+            .filter(|a| a.conversation_id == conversation_id)
+            .cloned()
+            .collect();
+        // Oldest-first; ties broken by id so output is stable.
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        v.truncate(ACTION_LIST_LIMIT);
+        v
+    }
+
+    async fn get_action(&self, id: &str) -> Option<ProposedAction> {
+        self.actions
+            .lock()
+            .expect("actions lock poisoned")
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+    }
+
+    async fn set_action_status(&self, id: &str, status: &str) -> Result<(), StoreError> {
+        let mut actions = self.actions.lock().expect("actions lock poisoned");
+        match actions.iter_mut().find(|a| a.id == id) {
+            Some(a) => {
+                a.status = status.to_string();
+                Ok(())
+            }
+            None => Err(StoreError::Backend(format!("no action with id {id}"))),
+        }
     }
 }
 
@@ -257,6 +341,27 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS actions (\
+                 id TEXT PRIMARY KEY, \
+                 conversation_id TEXT NOT NULL, \
+                 kind TEXT NOT NULL, \
+                 title TEXT NOT NULL DEFAULT '', \
+                 body TEXT NOT NULL DEFAULT '', \
+                 extra TEXT NOT NULL DEFAULT '', \
+                 deep_link TEXT NOT NULL DEFAULT '', \
+                 status TEXT NOT NULL DEFAULT 'proposed', \
+                 created_at BIGINT NOT NULL\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_actions_conv_created \
+             ON actions (conversation_id, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -276,6 +381,20 @@ impl PgStore {
             conversation_id: row.try_get("conversation_id")?,
             role: row.try_get("role")?,
             content: row.try_get("content")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+
+    fn action_from_row(row: &sqlx::postgres::PgRow) -> Result<ProposedAction, sqlx::Error> {
+        Ok(ProposedAction {
+            id: row.try_get("id")?,
+            conversation_id: row.try_get("conversation_id")?,
+            kind: row.try_get("kind")?,
+            title: row.try_get("title")?,
+            body: row.try_get("body")?,
+            extra: row.try_get("extra")?,
+            deep_link: row.try_get("deep_link")?,
+            status: row.try_get("status")?,
             created_at: row.try_get("created_at")?,
         })
     }
@@ -369,8 +488,12 @@ impl PgStore {
     }
 
     async fn delete_conversation_async(&self, id: &str) -> Result<(), sqlx::Error> {
-        // Messages first (no FK cascade is declared — the schema stays portable), then the row.
+        // Child rows first (no FK cascade is declared — the schema stays portable), then the row.
         sqlx::query("DELETE FROM messages WHERE conversation_id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM actions WHERE conversation_id = $1")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -383,6 +506,64 @@ impl PgStore {
 
     async fn delete_message_async(&self, id: &str) -> Result<(), sqlx::Error> {
         sqlx::query("DELETE FROM messages WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn add_action_async(&self, a: &ProposedAction) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO actions \
+                 (id, conversation_id, kind, title, body, extra, deep_link, status, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&a.id)
+        .bind(&a.conversation_id)
+        .bind(&a.kind)
+        .bind(&a.title)
+        .bind(&a.body)
+        .bind(&a.extra)
+        .bind(&a.deep_link)
+        .bind(&a.status)
+        .bind(a.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_actions_async(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<ProposedAction>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, conversation_id, kind, title, body, extra, deep_link, status, created_at \
+             FROM actions WHERE conversation_id = $1 ORDER BY created_at ASC, id ASC LIMIT $2",
+        )
+        .bind(conversation_id)
+        .bind(ACTION_LIST_LIMIT as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::action_from_row).collect()
+    }
+
+    async fn get_action_async(&self, id: &str) -> Result<Option<ProposedAction>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT id, conversation_id, kind, title, body, extra, deep_link, status, created_at \
+             FROM actions WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some(Self::action_from_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn set_action_status_async(&self, id: &str, status: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE actions SET status = $1 WHERE id = $2")
+            .bind(status)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -461,6 +642,38 @@ impl Store for PgStore {
 
     async fn delete_message(&self, id: &str) -> Result<(), StoreError> {
         self.delete_message_async(id)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn add_action(&self, action: &ProposedAction) -> Result<(), StoreError> {
+        self.add_action_async(action).await.map_err(|e| {
+            if is_unique_violation(&e) {
+                StoreError::Conflict(action.id.clone())
+            } else {
+                StoreError::Backend(e.to_string())
+            }
+        })
+    }
+
+    async fn list_actions(&self, conversation_id: &str) -> Vec<ProposedAction> {
+        self.list_actions_async(conversation_id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "pg list_actions failed");
+                Vec::new()
+            })
+    }
+
+    async fn get_action(&self, id: &str) -> Option<ProposedAction> {
+        self.get_action_async(id).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "pg get_action failed");
+            None
+        })
+    }
+
+    async fn set_action_status(&self, id: &str, status: &str) -> Result<(), StoreError> {
+        self.set_action_status_async(id, status)
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))
     }

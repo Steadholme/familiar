@@ -15,13 +15,14 @@ use axum::{Form, Json};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::actions::{self, SiblingLinks};
 use crate::audit::AuditEvent;
 use crate::auth;
 use crate::config::TITLE_MAX_CHARS;
 use crate::error::AppError;
 use crate::handlers::{esc, fmt_time, topbar, APP_CSS, SHIELD_SVG};
 use crate::relay::{self, ChatMessage};
-use crate::store::{Conversation, Message};
+use crate::store::{Conversation, Message, ProposedAction, ACTION_PROPOSED};
 use crate::{markdown, new_id, now_secs, AppState};
 
 const CHAT_HTML: &str = include_str!("../../templates/chat.html");
@@ -99,7 +100,8 @@ pub async fn index(
     let main = match &active {
         Some(conv) => {
             let messages = state.store.list_messages(&conv.id).await;
-            render_thread(conv, &messages, &csrf)
+            let actions = state.store.list_actions(&conv.id).await;
+            render_thread(conv, &messages, &actions, &csrf)
         }
         None => render_empty(&csrf),
     };
@@ -197,16 +199,26 @@ pub async fn post_message(
         })
         .await?;
 
+    // 1b. deterministic intent routing: an action message ("draft a blog post", "schedule …",
+    //     "draft a reply …", or a /blog|/schedule|/mail slash-command) is PROPOSED, not chatted.
+    //     We draft the content, build a prefilled sibling deep link, persist the proposal, and
+    //     narrate it — the user confirms + commits in the real app through the gateway.
+    if let Some(intent) = actions::route_intent(&content) {
+        let reply_at = propose_action(&state, &sub, &conv, &intent).await?;
+        let title = fresh_title(&conv, &content);
+        state
+            .store
+            .update_conversation(&conv.id, &title, reply_at)
+            .await?;
+        return Ok(redirect(&format!("/?c={}", conv.id)));
+    }
+
     // 2-4. ask Relay over the full history (incl. the just-stored user turn) and persist the
     //       assistant turn. Any Relay failure degrades to the persisted note — never a 500.
     let (ok, reply_at) = generate_reply(&state, &conv.id).await?;
 
     // 5. keep the conversation fresh + auto-title it from the first user turn.
-    let title = if conv.title == "New chat" {
-        markdown::derive_title(&content, TITLE_MAX_CHARS)
-    } else {
-        conv.title.clone()
-    };
+    let title = fresh_title(&conv, &content);
     state
         .store
         .update_conversation(&conv.id, &title, reply_at)
@@ -221,6 +233,94 @@ pub async fn post_message(
     ));
 
     Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+/// Auto-title a still-default conversation from its first user turn; otherwise keep the title.
+fn fresh_title(conv: &Conversation, first_content: &str) -> String {
+    if conv.title == "New chat" {
+        markdown::derive_title(first_content, TITLE_MAX_CHARS)
+    } else {
+        conv.title.clone()
+    }
+}
+
+/// The sibling compose bases from config, for [`actions::deep_link`].
+fn sibling_links(state: &AppState) -> SiblingLinks<'_> {
+    SiblingLinks {
+        blog: &state.config.blog_base_url,
+        cal: &state.config.cal_base_url,
+        mail: &state.config.mail_base_url,
+    }
+}
+
+/// Draft an action, persist it as a `proposed` row on the conversation, and add a short assistant
+/// narration turn. Returns the narration's `created_at` (used to refresh `updated_at`). The body is
+/// drafted by Relay when reachable; a Relay failure degrades to the deterministic fallback body
+/// (NEVER a 500). Familiar NEVER POSTs to a sibling — only the deep link is built + stored.
+async fn propose_action(
+    state: &AppState,
+    sub: &str,
+    conv: &Conversation,
+    intent: &actions::Intent,
+) -> Result<i64, AppError> {
+    // Draft the body via Relay (single-shot); degrade to the deterministic fallback on failure.
+    let model_text = relay::complete_prompt(&state.http, &state.config, &actions::draft_prompt(intent))
+        .await
+        .ok();
+    let draft = actions::build_draft(intent, model_text.as_deref());
+    let link = actions::deep_link(&sibling_links(state), &draft);
+
+    let extra = match draft.kind {
+        actions::ActionKind::Schedule => draft.when.clone(),
+        actions::ActionKind::Mail => draft.recipient.clone(),
+        actions::ActionKind::Blog => String::new(),
+    };
+
+    let now = now_secs();
+    state
+        .store
+        .add_action(&ProposedAction {
+            id: new_id("act"),
+            conversation_id: conv.id.clone(),
+            kind: draft.kind.as_str().to_string(),
+            title: draft.title.clone(),
+            body: draft.body.clone(),
+            extra,
+            deep_link: link,
+            status: ACTION_PROPOSED.to_string(),
+            created_at: now,
+        })
+        .await?;
+
+    // A concise assistant narration turn so the thread reads naturally (the interactive confirm
+    // card is rendered separately from the persisted proposal).
+    let narration = format!(
+        "I drafted a {label} titled **{title}**. Review it below, then confirm to open it \
+         prefilled in {app} — you commit there.",
+        label = draft.kind.label(),
+        title = draft.title,
+        app = draft.kind.app_name(),
+    );
+    let reply_at = now_secs();
+    state
+        .store
+        .add_message(&Message {
+            id: new_id("msg"),
+            conversation_id: conv.id.clone(),
+            role: "assistant".to_string(),
+            content: narration,
+            created_at: reply_at,
+        })
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.action_proposed",
+        sub,
+        &conv.id,
+        &format!("kind={}", draft.kind.as_str()),
+    ));
+
+    Ok(reply_at)
 }
 
 // ---------------------------------------------------------------------------
@@ -347,6 +447,69 @@ pub async fn delete_conversation(
 }
 
 // ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/actions/{action_id}/confirm — commit-through-link
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/actions/{action_id}/confirm` — record the user's confirmation of a
+/// proposed action (a local, CSRF-guarded, audited write), then 303-redirect to the sibling compose
+/// deep link. Familiar NEVER POSTs to the sibling; the user commits in the real app through the
+/// gateway. Owner-scoped: a non-owner (or unknown id) gets a 404 — no existence leak.
+pub async fn confirm_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, action_id)): Path<(String, String)>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let (conv, action) = owned_action(&state, &id, &action_id, &sub).await?;
+
+    state
+        .store
+        .set_action_status(&action.id, crate::store::ACTION_CONFIRMED)
+        .await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.action_confirmed",
+        &sub,
+        &conv.id,
+        &format!("kind={} action={}", action.kind, action.id),
+    ));
+
+    // Bounce the user to the prefilled compose form (through the gateway).
+    Ok(redirect(&action.deep_link))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/actions/{action_id}/dismiss — discard a proposal
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/actions/{action_id}/dismiss` — discard a proposed action
+/// (owner-scoped, CSRF-guarded, audited). Bounces back to the thread.
+pub async fn dismiss_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, action_id)): Path<(String, String)>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let (conv, action) = owned_action(&state, &id, &action_id, &sub).await?;
+
+    state
+        .store
+        .set_action_status(&action.id, crate::store::ACTION_DISMISSED)
+        .await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.action_dismissed",
+        &sub,
+        &conv.id,
+        &format!("kind={} action={}", action.kind, action.id),
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
 // GET /api/conversations/{id} — JSON history
 // ---------------------------------------------------------------------------
 
@@ -428,6 +591,25 @@ async fn owned_conversation(
         .ok_or_else(|| AppError::NotFound("no such conversation".to_string()))
 }
 
+/// Fetch a proposed action AND its owning conversation, scoped to `sub`. A `NotFound` covers an
+/// unknown conversation/action, a non-owner, and an action that does not belong to `{id}` — so
+/// existence never leaks across users or conversations.
+async fn owned_action(
+    state: &AppState,
+    conv_id: &str,
+    action_id: &str,
+    sub: &str,
+) -> Result<(Conversation, ProposedAction), AppError> {
+    let conv = owned_conversation(state, conv_id, sub).await?;
+    let action = state
+        .store
+        .get_action(action_id)
+        .await
+        .filter(|a| a.conversation_id == conv.id)
+        .ok_or_else(|| AppError::NotFound("no such action".to_string()))?;
+    Ok((conv, action))
+}
+
 /// Render the conversation sidebar list. Each row links to `/?c={id}`; the active one is marked.
 fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
     if convs.is_empty() {
@@ -450,13 +632,26 @@ fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
     out
 }
 
-/// Render the active thread (head + management controls + bubbles + composer).
-fn render_thread(conv: &Conversation, messages: &[Message], csrf: &str) -> String {
+/// Render the active thread (head + management controls + bubbles + pending action cards +
+/// composer).
+fn render_thread(
+    conv: &Conversation,
+    messages: &[Message],
+    actions: &[ProposedAction],
+    csrf: &str,
+) -> String {
     let bubbles = if messages.is_empty() {
         r#"<div class="thread__hint">Send a message to start the conversation.</div>"#.to_string()
     } else {
         messages.iter().map(render_bubble).collect::<String>()
     };
+
+    // Only still-`proposed` actions render as interactive confirm cards.
+    let cards = actions
+        .iter()
+        .filter(|a| a.status == ACTION_PROPOSED)
+        .map(|a| render_action_card(&conv.id, a, csrf))
+        .collect::<String>();
 
     // Regenerate is only meaningful once the thread ends in an assistant reply.
     let can_regen = messages
@@ -498,6 +693,7 @@ fn render_thread(conv: &Conversation, messages: &[Message], csrf: &str) -> Strin
   <div class="messages">
 {bubbles}
   </div>
+  {cards}
   {regen}
   <form class="composer" method="post" action="/api/conversations/{id}/messages">
     <input type="hidden" name="csrf_token" value="{csrf}">
@@ -512,10 +708,66 @@ fn render_thread(conv: &Conversation, messages: &[Message], csrf: &str) -> Strin
         count = messages.len(),
         plural = if messages.len() == 1 { "" } else { "s" },
         bubbles = bubbles,
+        cards = cards,
         regen = regen,
         id = esc(&conv.id),
         csrf = esc(csrf),
         title_max = TITLE_MAX_CHARS,
+    )
+}
+
+/// Render one pending proposed-action confirm card: the drafted title/body preview, the sibling
+/// deep link (transparency), and CSRF-guarded Confirm / Dismiss forms. All producer/model text is
+/// escaped; the body is rendered through the same sanitizer as an assistant reply.
+fn render_action_card(conv_id: &str, action: &ProposedAction, csrf: &str) -> String {
+    // Re-hydrate the typed kind for its label/app name; fall back gracefully on an unknown string.
+    let kind = actions::ActionKind::from_str(&action.kind);
+    let (label, app) = match kind {
+        Some(k) => (k.label(), k.app_name()),
+        None => ("action", "the app"),
+    };
+
+    // Kind-specific meta line (schedule time / mail recipient).
+    let meta = match (kind, action.extra.trim()) {
+        (Some(actions::ActionKind::Schedule), w) if !w.is_empty() => {
+            format!(r#"<div class="action-card__meta">When: {}</div>"#, esc(w))
+        }
+        (Some(actions::ActionKind::Mail), to) if !to.is_empty() => {
+            format!(r#"<div class="action-card__meta">To: {}</div>"#, esc(to))
+        }
+        _ => String::new(),
+    };
+
+    format!(
+        r#"<div class="action-card action-card--{kind_cls}">
+  <div class="action-card__head">
+    <span class="action-card__badge">Proposed {label}</span>
+    <span class="action-card__title">{title}</span>
+  </div>
+  {meta}
+  <div class="action-card__body markdown">{body}</div>
+  <div class="action-card__actions">
+    <form method="post" action="/api/conversations/{cid}/actions/{aid}/confirm">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button class="btn btn-primary btn-sm" type="submit">Confirm &amp; open in {app}</button>
+    </form>
+    <form method="post" action="/api/conversations/{cid}/actions/{aid}/dismiss">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button class="btn btn-ghost btn-sm" type="submit">Dismiss</button>
+    </form>
+    <a class="action-card__link" href="{link}" target="_blank" rel="noopener noreferrer">Preview link</a>
+  </div>
+</div>"#,
+        kind_cls = esc(&action.kind),
+        label = label,
+        title = esc(&action.title),
+        meta = meta,
+        body = markdown::render_html(&action.body),
+        cid = esc(conv_id),
+        aid = esc(&action.id),
+        csrf = esc(csrf),
+        app = esc(app),
+        link = esc(&action.deep_link),
     )
 }
 
