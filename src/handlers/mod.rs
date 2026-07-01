@@ -4,8 +4,8 @@
 //! the message/Relay flow.
 //!
 //! The shared design tokens / CSS are embedded (via `include_str!`) and inlined into every page,
-//! matching the HOLDFAST enterprise brand (the same Keystone/inkwell look): brand gradient, indigo
-//! accent, dark command-center surfaces, system fonts.
+//! matching the estate's Odyssey design language (the same tokens as the portal): light neutral
+//! canvas, white hairline-bordered surfaces, one restrained indigo accent, self-hosted Inter.
 
 pub mod chat;
 pub mod health;
@@ -80,6 +80,7 @@ pub fn topbar(page_title: &str, email: &str) -> String {
     <a class="brand" href="/" aria-label="HOLDFAST Familiar">
       <span class="brand__glyph" aria-hidden="true">{shield}</span>
       <span class="brand__word">HOLDFAST</span>
+      <span class="brand__product">Familiar</span>
     </a>
     <div class="topbar__right">
       <span class="topbar__title">{title}</span>
