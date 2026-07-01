@@ -109,6 +109,13 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
     // (flows/runs). In `postgres` mode both schemas live in the SAME database (two pools, one URL);
     // each runs its own idempotent migration.
     let store_kind = env_nonempty("FAMILIAR_STORE").unwrap_or_else(|| "memory".to_string());
+
+    // Durability guard: in prod (or when REQUIRE_PERSISTENCE is truthy) the volatile in-memory
+    // store silently drops every conversation/message/flow (both surfaces) on restart. Refuse to
+    // boot on it here — startup only, never mid-request. With HOLDFAST_PROFILE unset dev stays
+    // memory-friendly.
+    let require_persistence = env_prod_profile() || env_truthy("REQUIRE_PERSISTENCE");
+
     let store: Arc<dyn Store>;
     let flows: Arc<dyn crate::flows::store::FlowStore>;
     match store_kind.as_str() {
@@ -135,11 +142,20 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
             flows = Arc::new(pg_flows);
         }
         "memory" => {
+            if require_persistence {
+                return Err(
+                    "HOLDFAST_PROFILE=prod (or REQUIRE_PERSISTENCE) forbids the volatile in-memory \
+                     store: set FAMILIAR_STORE=postgres and FAMILIAR_DATABASE_URL (or DATABASE_URL)"
+                        .to_string(),
+                );
+            }
             store = Arc::new(InMemoryStore::new());
             flows = Arc::new(crate::flows::store::InMemoryFlowStore::new());
         }
         other => return Err(format!("unknown FAMILIAR_STORE={other} (use memory|postgres)")),
     };
+
+    tracing::info!(store = %store_kind, "durability posture");
 
     let rate = Arc::new(RateLimiter::new(
         config.rate_capacity,
@@ -172,6 +188,15 @@ fn build_http_client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(10))
         .build()
         .expect("failed to build reqwest client")
+}
+
+/// True when `HOLDFAST_PROFILE` names the production posture (`prod`, case-insensitive). Mirrors
+/// [`env_truthy`]: absent/other values leave dev in its memory-friendly default.
+fn env_prod_profile() -> bool {
+    std::env::var("HOLDFAST_PROFILE")
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("prod")
 }
 
 /// Interpret a boolean-ish env var (`on` / `true` / `1` / `yes`, case-insensitive).
