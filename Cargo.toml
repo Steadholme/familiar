@@ -44,6 +44,10 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 # libc-backed shim and `hex` (already used by watchtower) encodes the bytes.
 getrandom = "0.2"
 hex = "0.4"
+# HMAC-SHA256 verification of the gateway-injected identity signature (X-Auth-Sig). Shared
+# primitive with the rest of the estate; the canonical message matches Sluice's Go signer.
+hmac = "0.12"
+sha2 = "0.10"
 # Call to Relay (the sovereign OpenAI-compatible gateway). rustls (NO OpenSSL), JSON helpers.
 # default-features off so no native-tls/openssl is dragged in — the binary stays glibc-only.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
