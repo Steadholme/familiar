@@ -5,9 +5,9 @@
 //! - [`runs`] — a single run's transcript at `/flows/run/{id}` (each step's prompt + completion).
 //!
 //! These keep cascade's own page/error shells and small render helpers, but REUSE Familiar's shared
-//! [`crate::handlers::APP_CSS`], [`crate::handlers::esc`], [`crate::handlers::SHIELD_SVG`], and
-//! [`crate::handlers::LOGOUT_URL`] — the CSS is never duplicated. All producer-supplied text (flow
-//! names, prompts, completions) is HTML-escaped on render — the console injects NO raw HTML.
+//! [`crate::handlers::APP_CSS`], [`crate::handlers::esc`], and the shared v2 [`crate::handlers::appbar`]
+//! (so the chrome is identical across surfaces) — the CSS is never duplicated. All producer-supplied
+//! text (flow names, prompts, completions) is HTML-escaped on render — the console injects NO raw HTML.
 
 pub mod console;
 pub mod runs;
@@ -17,7 +17,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::http::header;
 
 use crate::flows::model::{STATUS_DEGRADED, STATUS_DONE, STATUS_RUNNING};
-use crate::handlers::{esc, surface_nav, APP_CSS, LOGOUT_URL, SHIELD_SVG};
+use crate::handlers::{appbar, esc, APP_CSS};
 
 /// Branded page + error shells (flows-specific; the chat surface keeps its own templates).
 const PAGE_HTML: &str = include_str!("../../../templates/flows.html");
@@ -105,10 +105,8 @@ pub fn short(s: &str, n: usize) -> String {
 pub fn page(title: &str, email: Option<&str>, body: &str) -> String {
     PAGE_HTML
         .replace("{{CSS}}", APP_CSS)
-        .replace("{{SHIELD}}", SHIELD_SVG)
+        .replace("{{APPBAR}}", &appbar("flows", email.unwrap_or("")))
         .replace("{{TITLE}}", &esc(title))
-        .replace("{{USERBOX}}", &userbox(title, email))
-        .replace("{{NAV}}", &surface_nav("flows"))
         .replace("{{BODY}}", body)
 }
 
@@ -131,41 +129,6 @@ pub fn redirect(location: &str) -> Response {
         .into_response()
 }
 
-/// The right side of the app-bar: the page title, an "All apps" link back to the apex portal, a
-/// user chip (avatar initial + signed-in email, when known), and the cross-subdomain logout link.
-/// Shared by every flows page so the chrome stays identical across the estate.
-pub fn userbox(title: &str, email: Option<&str>) -> String {
-    let chip = match email {
-        Some(e) if !e.is_empty() => {
-            let initial = e
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "H".to_string());
-            format!(
-                "<span class=\"userchip\"><span class=\"userchip__avatar\" aria-hidden=\"true\">{}</span><span class=\"user-email\">{}</span></span>",
-                esc(&initial),
-                esc(e),
-            )
-        }
-        _ => String::new(),
-    };
-    format!(
-        concat!(
-            "<span class=\"topbar__title\">{title}</span>",
-            "<a class=\"allapps\" href=\"https://w33d.xyz\" title=\"All apps\">",
-            "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">",
-            "<rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/>",
-            "<rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/></svg>All apps</a>",
-            "{chip}",
-            "<a class=\"btn btn-ghost btn-sm\" href=\"{LOGOUT_URL}\">Log out</a>",
-        ),
-        title = esc(title),
-        chip = chip,
-        LOGOUT_URL = LOGOUT_URL,
-    )
-}
-
 /// Render the branded error page (used by [`FlowError`]).
 pub fn render_error(
     status: StatusCode,
@@ -175,8 +138,7 @@ pub fn render_error(
 ) -> (StatusCode, Html<String>) {
     let body = ERROR_HTML
         .replace("{{CSS}}", APP_CSS)
-        .replace("{{SHIELD}}", SHIELD_SVG)
-        .replace("{{USERBOX}}", &userbox("Flows", email))
+        .replace("{{APPBAR}}", &appbar("flows", email.unwrap_or("")))
         .replace("{{STATUS}}", &status.as_u16().to_string())
         .replace("{{HEADING}}", &esc(heading))
         .replace("{{MESSAGE}}", &esc(message));

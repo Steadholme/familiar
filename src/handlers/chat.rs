@@ -23,7 +23,7 @@ use crate::audit::AuditEvent;
 use crate::auth;
 use crate::config::TITLE_MAX_CHARS;
 use crate::error::AppError;
-use crate::handlers::{esc, fmt_time, topbar, APP_CSS, SHIELD_SVG};
+use crate::handlers::{appbar, esc, fmt_time, APP_CSS, SHIELD_SVG};
 use crate::relay::{self, ChatMessage};
 use crate::store::{Conversation, Message, ProposedAction, ACTION_PROPOSED};
 use crate::{markdown, new_id, now_secs, AppState};
@@ -118,8 +118,7 @@ pub async fn index(
 
     let page = CHAT_HTML
         .replace("{{CSS}}", APP_CSS)
-        .replace("{{TOPBAR}}", &topbar("Assistant", &email))
-        .replace("{{NAV}}", &crate::handlers::surface_nav("chat"))
+        .replace("{{TOPBAR}}", &appbar("chat", &email))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{CONVERSATIONS}}", &sidebar)
         .replace("{{MAIN}}", &main)

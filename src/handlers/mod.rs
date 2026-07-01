@@ -21,28 +21,40 @@ pub const LOGOUT_URL: &str = "https://sso.w33d.xyz/_gw/auth/logout";
 /// The HOLDFAST shield glyph (small, for the app-bar brand lockup).
 pub const SHIELD_SVG: &str = r##"<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="hf-shield-sm" x1="8" y1="4" x2="40" y2="44" gradientUnits="userSpaceOnUse"><stop stop-color="#818CF8"/><stop offset="1" stop-color="#4F46E5"/></linearGradient></defs><path d="M24 4 8 9.5V22c0 11 7 17.4 16 21.5C33 39.4 40 33 40 22V9.5L24 4Z" fill="url(#hf-shield-sm)"/><rect x="20" y="19" width="8" height="13" rx="1" fill="#fff" fill-opacity="0.92"/><path d="M20 19v-2.5a4 4 0 0 1 8 0V19" stroke="#fff" stroke-width="2" stroke-opacity="0.92" fill="none"/></svg>"##;
 
-/// A subtle two-item pill nav letting the user move between the two surfaces of this single Relay
-/// console: Chat (`/`) and Flows (`/flows`). `active` is `"chat"` or `"flows"`; the active item is
-/// highlighted. Rendered on both surfaces; styled with the shared Odyssey kit tokens.
-pub fn surface_nav(active: &str) -> String {
-    let item = |href: &str, label: &str, key: &str| {
-        let cls = if active == key {
-            "surface-nav__item surface-nav__item--active"
-        } else {
-            "surface-nav__item"
-        };
-        let current = if active == key {
-            " aria-current=\"page\""
-        } else {
-            ""
-        };
-        format!("<a class=\"{cls}\" href=\"{href}\"{current}>{label}</a>")
-    };
-    format!(
-        "<nav class=\"surface-nav\" aria-label=\"Console surfaces\">{}{}</nav>",
-        item("/", "Chat", "chat"),
-        item("/flows", "Flows", "flows"),
-    )
+/// This deployable's per-app accent (the "Assistant" app), applied to the app-bar `.app-tile` via
+/// `--app` / `--app-soft` so Familiar is distinguished by its icon colour while the rest of the v2
+/// chrome stays on the shared indigo accent.
+const APP_ACCENT: &str = "#db2777";
+const APP_ACCENT_SOFT: &str = "#fce7f3";
+
+/// The Assistant (Familiar) app glyph — a Lucide-style "sparkles" line icon for the app-tile.
+pub const SPARKLES_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c.5 4 1.9 5.4 6 6-4.1.6-5.5 2-6 6-.5-4-1.9-5.4-6-6 4.1-.6 5.5-2 6-6Z"/><path d="M19 14c.2 1.6.8 2.2 2.5 2.5-1.7.3-2.3.9-2.5 2.5-.2-1.6-.8-2.2-2.5-2.5 1.7-.3 2.3-.9 2.5-2.5Z"/></svg>"##;
+
+/// Nav icon (Chat) — Lucide-style "message-square".
+const CHAT_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>"##;
+
+/// Nav icon (Flows) — Lucide-style "workflow" (two nodes joined by an elbow).
+const FLOWS_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/><path d="M6.75 10.5v3a3 3 0 0 0 3 3h3.75"/></svg>"##;
+
+/// "All apps" grid glyph — Lucide-style "layout-grid".
+const GRID_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>"##;
+
+/// Account glyph — Lucide-style "user" (also the anonymous avatar fallback glyph).
+const USER_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>"##;
+
+/// Sign-out glyph — Lucide-style "log-out".
+const LOGOUT_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>"##;
+
+/// Chevron glyph for the avatar-menu button — Lucide-style "chevron-down".
+const CARET_ICON_SVG: &str = r##"<svg class="usermenu__caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>"##;
+
+/// One uppercased initial derived from the signed-in email, for the avatar. Falls back to `H`.
+fn avatar_initial(email: &str) -> String {
+    email
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "H".to_string())
 }
 
 /// Minimal HTML escaping for text/attribute interpolation (defense-in-depth on every field).
@@ -54,46 +66,85 @@ pub fn esc(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-/// Render the shared app-bar: shield + HOLDFAST wordmark on the left; the page title, an "All apps"
-/// link back to the apex portal, the signed-in user chip (avatar initial + email), and a gateway
-/// Logout link on the right. A blank/placeholder `email` (e.g. on a no-session error page) omits the
-/// user chip, leaving just the All-apps link.
-pub fn topbar(page_title: &str, email: &str) -> String {
-    let chip = match email {
-        e if !e.is_empty() && e != "—" => {
-            let initial = e
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "H".to_string());
-            format!(
-                "<span class=\"userchip\"><span class=\"userchip__avatar\" aria-hidden=\"true\">{}</span><span class=\"user-email\">{}</span></span>",
-                esc(&initial),
-                esc(e),
-            )
-        }
-        _ => String::new(),
+/// Render the shared v2 app-bar for a Familiar surface.
+///
+/// `active` selects the highlighted nav item (`"chat"` → Chat `/`, `"flows"` → Flows `/flows`) and
+/// `email` is the signed-in identity. The brand tile carries the Assistant accent + sparkles glyph
+/// and links to `/`; the cross-surface nav (Chat / Flows) keeps the exact same hrefs the templates
+/// already used. On the right sit an "All apps" icon button (apex portal) and a CSS focus-within
+/// avatar menu listing Account, All apps, and the PRESERVED gateway sign-out (same [`LOGOUT_URL`]).
+///
+/// A blank/placeholder `email` (`""` or `"—"`, e.g. a no-session error page) still renders — the
+/// avatar falls back to a static user glyph and the name is omitted, never breaking the page.
+pub fn appbar(active: &str, email: &str) -> String {
+    let nav_item = |href: &str, label: &str, key: &str, icon: &str| {
+        let (cls, current) = if active == key {
+            ("appnav is-active", " aria-current=\"page\"")
+        } else {
+            ("appnav", "")
+        };
+        format!("<a class=\"{cls}\" href=\"{href}\"{current}>{icon}<span>{label}</span></a>")
     };
+
+    let has_identity = !email.is_empty() && email != "—";
+    let (avatar_html, name_html, head_html) = if has_identity {
+        let initial = esc(&avatar_initial(email));
+        let e = esc(email);
+        (
+            initial.clone(),
+            format!("<span class=\"usermenu__name\">{e}</span>"),
+            format!(
+                "<div class=\"avatar avatar--lg\" aria-hidden=\"true\">{initial}</div><div class=\"usermenu__ident\"><b>{e}</b><span>Signed in</span></div>",
+            ),
+        )
+    } else {
+        (
+            USER_ICON_SVG.to_string(),
+            String::new(),
+            format!(
+                "<div class=\"avatar avatar--lg\" aria-hidden=\"true\">{USER_ICON_SVG}</div><div class=\"usermenu__ident\"><b>Account</b><span>Not signed in</span></div>",
+            ),
+        )
+    };
+
     format!(
-        r#"<header class="topbar">
-  <div class="topbar__inner">
-    <a class="brand" href="/" aria-label="HOLDFAST Familiar">
-      <span class="brand__glyph" aria-hidden="true">{shield}</span>
-      <span class="brand__word">HOLDFAST</span>
-      <span class="brand__product">Familiar</span>
-    </a>
-    <div class="topbar__right">
-      <span class="topbar__title">{title}</span>
-      <a class="allapps" href="https://w33d.xyz" title="All apps"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>All apps</a>
-      {chip}
-      <a class="btn btn-ghost btn-sm" href="{logout}">Log out</a>
+        r##"<header class="appbar">
+  <a class="appbar__brand" href="/" aria-label="HOLDFAST Familiar">
+    <span class="app-tile" style="--app:{app};--app-soft:{app_soft}" aria-hidden="true">{sparkles}</span>
+    <span class="appbar__name"><b>Familiar</b><span>ami.w33d.xyz</span></span>
+  </a>
+  <nav class="appbar__nav" aria-label="Console surfaces">{chat_nav}{flows_nav}</nav>
+  <div class="appbar__spacer"></div>
+  <div class="appbar__right">
+    <a class="iconbtn" href="https://w33d.xyz" title="All apps" aria-label="All apps">{grid}</a>
+    <div class="usermenu">
+      <button class="usermenu__btn" type="button" aria-haspopup="true">
+        <span class="avatar" aria-hidden="true">{avatar}</span>
+        {name}
+        {caret}
+      </button>
+      <div class="usermenu__pop" role="menu">
+        <div class="usermenu__head">{head}</div>
+        <a class="menuitem" role="menuitem" href="https://account.w33d.xyz">{user}<span>Account</span></a>
+        <a class="menuitem" role="menuitem" href="https://w33d.xyz">{grid}<span>All apps</span></a>
+        <a class="menuitem menuitem--danger" role="menuitem" href="{logout}">{logout_icon}<span>Log out</span></a>
+      </div>
     </div>
   </div>
-</header>"#,
-        shield = SHIELD_SVG,
-        title = esc(page_title),
-        chip = chip,
+</header>"##,
+        app = APP_ACCENT,
+        app_soft = APP_ACCENT_SOFT,
+        sparkles = SPARKLES_SVG,
+        chat_nav = nav_item("/", "Chat", "chat", CHAT_ICON_SVG),
+        flows_nav = nav_item("/flows", "Flows", "flows", FLOWS_ICON_SVG),
+        grid = GRID_ICON_SVG,
+        avatar = avatar_html,
+        name = name_html,
+        caret = CARET_ICON_SVG,
+        head = head_html,
+        user = USER_ICON_SVG,
         logout = LOGOUT_URL,
+        logout_icon = LOGOUT_ICON_SVG,
     )
 }
 
@@ -141,7 +192,7 @@ pub fn error_page(status: StatusCode, message: &str) -> String {
 <meta name="color-scheme" content="light">
 <title>{code} {reason} · Familiar</title><style>{css}</style></head>
 <body class="page-reading">
-{topbar}
+{appbar}
 <main class="reader">
   <div class="error-card">
     <div class="error-card__code">{code}</div>
@@ -152,7 +203,7 @@ pub fn error_page(status: StatusCode, message: &str) -> String {
 </main>
 </body></html>"#,
         css = APP_CSS,
-        topbar = topbar("Familiar", "—"),
+        appbar = appbar("chat", "—"),
         code = code,
         reason = esc(reason),
         msg = esc(message),
