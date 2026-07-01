@@ -148,6 +148,163 @@ async fn full_chat_flow_in_memory() {
 }
 
 #[tokio::test]
+async fn regenerate_rename_and_delete_flow() {
+    let state = test_state();
+
+    // Open a chat + send one message (Relay down -> graceful note persisted as the assistant turn).
+    let conv_id = open_chat(&state, "u_dana", "dana@hf").await;
+    let body = form(&[("content", "first question"), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages"),
+            &body,
+            Some(("u_dana", "dana@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // Two messages so far: user + assistant.
+    assert_eq!(message_count(&state, &conv_id, "u_dana").await, 2);
+
+    // --- regenerate: drops the trailing assistant turn, re-asks, ends at 2 again -----------
+    let body = form(&[("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/regenerate"),
+            &body,
+            Some(("u_dana", "dana@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "regenerate redirects");
+    let msgs = messages(&state, &conv_id, "u_dana").await;
+    assert_eq!(msgs.len(), 2, "still user + one (fresh) assistant turn");
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[0]["content"], "first question", "user turn preserved");
+    assert_eq!(msgs[1]["role"], "assistant");
+
+    // Non-owner cannot regenerate.
+    let body = form(&[("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/regenerate"),
+            &body,
+            Some(("u_evil", "evil@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "non-owner cannot regenerate");
+
+    // --- rename: title changes, message set is untouched ------------------------------------
+    let body = form(&[("title", "Renamed thread"), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/rename"),
+            &body,
+            Some(("u_dana", "dana@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "rename redirects");
+    let (status, body) = call(
+        &state,
+        get_auth(&format!("/api/conversations/{conv_id}"), "u_dana", "dana@hf"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["title"], "Renamed thread");
+
+    // Blank rename is rejected.
+    let body = form(&[("title", "   "), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/rename"),
+            &body,
+            Some(("u_dana", "dana@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "empty title rejected");
+
+    // Rename without CSRF is rejected.
+    let body = form(&[("title", "hijacked"), ("csrf_token", "WRONG")]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/rename"),
+            &body,
+            Some(("u_dana", "dana@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "rename needs CSRF");
+
+    // --- delete: non-owner blocked, then owner deletes it -----------------------------------
+    let body = form(&[("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/delete"),
+            &body,
+            Some(("u_evil", "evil@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "non-owner cannot delete");
+
+    let body = form(&[("csrf_token", CSRF)]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf(
+            &format!("/api/conversations/{conv_id}/delete"),
+            &body,
+            Some(("u_dana", "dana@hf")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/"),
+        "delete bounces to the index"
+    );
+
+    // Gone: the owner now gets a 404 (conversation + its messages removed).
+    let (status, _) = call(
+        &state,
+        get_auth(&format!("/api/conversations/{conv_id}"), "u_dana", "dana@hf"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "conversation deleted");
+}
+
+#[tokio::test]
+async fn regenerate_requires_trailing_assistant_turn() {
+    let state = test_state();
+    // A brand-new chat has no assistant reply yet -> nothing to regenerate -> 400.
+    let conv_id = open_chat(&state, "u_ida", "ida@hf").await;
+    let body = form(&[("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/regenerate"),
+            &body,
+            Some(("u_ida", "ida@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "nothing to regenerate");
+}
+
+#[tokio::test]
 async fn empty_message_is_rejected() {
     let state = test_state();
 
@@ -237,6 +394,37 @@ async fn per_user_rate_cap_trips() {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/// Open a new conversation as `(sub, email)` and return its id.
+async fn open_chat(state: &AppState, sub: &str, email: &str) -> String {
+    let body = form(&[("csrf_token", CSRF)]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf("/api/conversations", &body, Some((sub, email))))
+        .await
+        .unwrap();
+    resp.headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .trim_start_matches("/?c=")
+        .to_string()
+}
+
+/// Fetch a conversation's messages (as owner) via the JSON history endpoint.
+async fn messages(state: &AppState, conv_id: &str, sub: &str) -> Vec<serde_json::Value> {
+    let (status, body) = call(
+        state,
+        get_auth(&format!("/api/conversations/{conv_id}"), sub, "x@hf"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    v["messages"].as_array().cloned().unwrap_or_default()
+}
+
+async fn message_count(state: &AppState, conv_id: &str, sub: &str) -> usize {
+    messages(state, conv_id, sub).await.len()
+}
 
 async fn call(state: &AppState, req: Request<Body>) -> (StatusCode, String) {
     let resp = app(state.clone()).oneshot(req).await.unwrap();

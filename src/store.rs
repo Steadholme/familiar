@@ -64,10 +64,16 @@ pub trait Store: Send + Sync {
         title: &str,
         updated_at: i64,
     ) -> Result<(), StoreError>;
+    /// Delete a conversation AND all of its messages (ownership is enforced in the handler).
+    /// Idempotent: deleting an unknown id is a no-op success.
+    async fn delete_conversation(&self, id: &str) -> Result<(), StoreError>;
     /// A conversation's messages, oldest-first, capped at [`MSG_LIST_LIMIT`].
     async fn list_messages(&self, conversation_id: &str) -> Vec<Message>;
     /// Append a message to a conversation.
     async fn add_message(&self, message: &Message) -> Result<(), StoreError>;
+    /// Delete a single message by id (used to drop the trailing assistant turn before a regenerate).
+    /// Idempotent: deleting an unknown id is a no-op success.
+    async fn delete_message(&self, id: &str) -> Result<(), StoreError>;
 }
 
 // --------------------------------------------------------------------------------------
@@ -142,6 +148,18 @@ impl Store for InMemoryStore {
         }
     }
 
+    async fn delete_conversation(&self, id: &str) -> Result<(), StoreError> {
+        self.conversations
+            .lock()
+            .expect("conversations lock poisoned")
+            .retain(|c| c.id != id);
+        self.messages
+            .lock()
+            .expect("messages lock poisoned")
+            .retain(|m| m.conversation_id != id);
+        Ok(())
+    }
+
     async fn list_messages(&self, conversation_id: &str) -> Vec<Message> {
         let msgs = self.messages.lock().expect("messages lock poisoned");
         let mut v: Vec<Message> = msgs
@@ -161,6 +179,14 @@ impl Store for InMemoryStore {
             return Err(StoreError::Conflict(message.id.clone()));
         }
         msgs.push(message.clone());
+        Ok(())
+    }
+
+    async fn delete_message(&self, id: &str) -> Result<(), StoreError> {
+        self.messages
+            .lock()
+            .expect("messages lock poisoned")
+            .retain(|m| m.id != id);
         Ok(())
     }
 }
@@ -341,6 +367,27 @@ impl PgStore {
         .await?;
         Ok(())
     }
+
+    async fn delete_conversation_async(&self, id: &str) -> Result<(), sqlx::Error> {
+        // Messages first (no FK cascade is declared — the schema stays portable), then the row.
+        sqlx::query("DELETE FROM messages WHERE conversation_id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM conversations WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_message_async(&self, id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM messages WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 /// True when a sqlx error is a UNIQUE/PK violation (Postgres SQLSTATE 23505).
@@ -396,6 +443,12 @@ impl Store for PgStore {
             })
     }
 
+    async fn delete_conversation(&self, id: &str) -> Result<(), StoreError> {
+        self.delete_conversation_async(id)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
     async fn add_message(&self, message: &Message) -> Result<(), StoreError> {
         self.add_message_async(message).await.map_err(|e| {
             if is_unique_violation(&e) {
@@ -404,5 +457,11 @@ impl Store for PgStore {
                 StoreError::Backend(e.to_string())
             }
         })
+    }
+
+    async fn delete_message(&self, id: &str) -> Result<(), StoreError> {
+        self.delete_message_async(id)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
     }
 }

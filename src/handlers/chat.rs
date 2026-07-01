@@ -53,6 +53,22 @@ pub struct NewChatForm {
     pub csrf_token: String,
 }
 
+/// A form carrying only the CSRF token (delete / regenerate — the target is the path id).
+#[derive(Debug, Deserialize)]
+pub struct CsrfForm {
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+/// Rename form body: the new title + the double-submit CSRF token.
+#[derive(Debug, Deserialize)]
+pub struct RenameForm {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
 // ---------------------------------------------------------------------------
 // GET / — the chat UI
 // ---------------------------------------------------------------------------
@@ -181,36 +197,9 @@ pub async fn post_message(
         })
         .await?;
 
-    // 2. build the Relay request: the persona system prompt + this conversation's full history
-    //    (which now includes the just-stored user turn).
-    let history = state.store.list_messages(&conv.id).await;
-    let mut messages = Vec::with_capacity(history.len() + 1);
-    messages.push(ChatMessage::new("system", state.config.system_prompt.clone()));
-    for m in &history {
-        messages.push(ChatMessage::new(m.role.clone(), m.content.clone()));
-    }
-
-    // 3. ask Relay. Any failure degrades to the persisted unavailable note — never a 500.
-    let (reply, ok) = match relay::complete(&state.http, &state.config, &messages).await {
-        Ok(text) => (text, true),
-        Err(e) => {
-            tracing::warn!(error = %e, conversation = %conv.id, "relay call failed — degrading");
-            (UNAVAILABLE_NOTE.to_string(), false)
-        }
-    };
-
-    // 4. persist the assistant turn.
-    let reply_at = now_secs();
-    state
-        .store
-        .add_message(&Message {
-            id: new_id("msg"),
-            conversation_id: conv.id.clone(),
-            role: "assistant".to_string(),
-            content: reply,
-            created_at: reply_at,
-        })
-        .await?;
+    // 2-4. ask Relay over the full history (incl. the just-stored user turn) and persist the
+    //       assistant turn. Any Relay failure degrades to the persisted note — never a 500.
+    let (ok, reply_at) = generate_reply(&state, &conv.id).await?;
 
     // 5. keep the conversation fresh + auto-title it from the first user turn.
     let title = if conv.title == "New chat" {
@@ -232,6 +221,129 @@ pub async fn post_message(
     ));
 
     Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/regenerate — redo the last assistant reply
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/regenerate` — drop the trailing assistant turn and re-ask Relay
+/// over the remaining history (ending at the last user turn). Owner-scoped, CSRF-guarded, rate-
+/// capped (it hits Relay). Never 500s on a Relay failure; persists the graceful note instead.
+pub async fn regenerate_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    // Regenerate calls Relay, so it draws from the same per-user bucket as a normal ask.
+    if !state.rate.allow(&sub) {
+        state.audit.emit(AuditEvent::warning(
+            "familiar.rate_limited",
+            &sub,
+            &conv.id,
+            "per-user ask bucket empty",
+        ));
+        return Err(AppError::TooManyRequests(
+            "you're sending messages too fast — wait a moment and retry".to_string(),
+        ));
+    }
+
+    // Drop the trailing assistant turn so Relay re-answers the last user turn. If the thread does
+    // not end in an assistant reply there is nothing to regenerate.
+    let history = state.store.list_messages(&conv.id).await;
+    match history.last() {
+        Some(last) if last.role == "assistant" => {
+            state.store.delete_message(&last.id).await?;
+        }
+        _ => return Err(AppError::InvalidRequest("nothing to regenerate".to_string())),
+    }
+
+    let (ok, reply_at) = generate_reply(&state, &conv.id).await?;
+    state
+        .store
+        .update_conversation(&conv.id, &conv.title, reply_at)
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.regenerate",
+        &sub,
+        &conv.id,
+        &format!("relay={}", if ok { "ok" } else { "unavailable" }),
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/rename — rename a conversation
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/rename` — set a new title (owner-scoped, CSRF-guarded). Reuses the
+/// `update_conversation` store method; `updated_at` is preserved so the sidebar order is unchanged.
+pub async fn rename_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<RenameForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let raw = form.title.trim();
+    if raw.is_empty() {
+        return Err(AppError::InvalidRequest("title is required".to_string()));
+    }
+    // Collapse whitespace + cap length exactly like the auto-title path.
+    let title = markdown::derive_title(raw, TITLE_MAX_CHARS);
+
+    state
+        .store
+        .update_conversation(&conv.id, &title, conv.updated_at)
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.rename",
+        &sub,
+        &conv.id,
+        "conversation renamed",
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/delete — delete a conversation
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/delete` — delete a conversation and all its messages (owner-scoped,
+/// CSRF-guarded). A non-owner (or unknown id) gets a 404 — no existence leak. Bounces to `/`.
+pub async fn delete_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    state.store.delete_conversation(&conv.id).await?;
+    tracing::info!(conversation = %conv.id, "conversation deleted");
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.delete_chat",
+        &sub,
+        &conv.id,
+        "conversation deleted",
+    ));
+
+    Ok(redirect("/"))
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +378,40 @@ pub async fn conversation_json(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Build the Relay request from the persona system prompt + the conversation's current history,
+/// ask Relay, and persist the assistant turn. Any Relay failure degrades to the persisted
+/// unavailable note — never a 500. Returns `(relay_ok, reply_created_at)` so the caller can refresh
+/// `updated_at`. Shared by the send and regenerate paths.
+async fn generate_reply(state: &AppState, conv_id: &str) -> Result<(bool, i64), AppError> {
+    let history = state.store.list_messages(conv_id).await;
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    messages.push(ChatMessage::new("system", state.config.system_prompt.clone()));
+    for m in &history {
+        messages.push(ChatMessage::new(m.role.clone(), m.content.clone()));
+    }
+
+    let (reply, ok) = match relay::complete(&state.http, &state.config, &messages).await {
+        Ok(text) => (text, true),
+        Err(e) => {
+            tracing::warn!(error = %e, conversation = %conv_id, "relay call failed — degrading");
+            (UNAVAILABLE_NOTE.to_string(), false)
+        }
+    };
+
+    let reply_at = now_secs();
+    state
+        .store
+        .add_message(&Message {
+            id: new_id("msg"),
+            conversation_id: conv_id.to_string(),
+            role: "assistant".to_string(),
+            content: reply,
+            created_at: reply_at,
+        })
+        .await?;
+    Ok((ok, reply_at))
+}
 
 /// Fetch a conversation that `sub` owns, or a `NotFound` (covering both unknown ids and non-owners
 /// so existence never leaks across users).
@@ -304,7 +450,7 @@ fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
     out
 }
 
-/// Render the active thread (head + bubbles + composer).
+/// Render the active thread (head + management controls + bubbles + composer).
 fn render_thread(conv: &Conversation, messages: &[Message], csrf: &str) -> String {
     let bubbles = if messages.is_empty() {
         r#"<div class="thread__hint">Send a message to start the conversation.</div>"#.to_string()
@@ -312,15 +458,47 @@ fn render_thread(conv: &Conversation, messages: &[Message], csrf: &str) -> Strin
         messages.iter().map(render_bubble).collect::<String>()
     };
 
+    // Regenerate is only meaningful once the thread ends in an assistant reply.
+    let can_regen = messages
+        .last()
+        .map(|m| m.role == "assistant")
+        .unwrap_or(false);
+    let regen = if can_regen {
+        format!(
+            r#"<form class="regen" method="post" action="/api/conversations/{id}/regenerate">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <button class="btn btn-ghost btn-sm" type="submit">Regenerate reply</button>
+  </form>"#,
+            id = esc(&conv.id),
+            csrf = esc(csrf),
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"<div class="thread">
   <div class="thread__head">
-    <h1 class="thread__title">{title}</h1>
-    <span class="thread__count">{count} message{plural}</span>
+    <div class="thread__heading">
+      <h1 class="thread__title">{title}</h1>
+      <span class="thread__count">{count} message{plural}</span>
+    </div>
+    <div class="thread__actions">
+      <form class="rename" method="post" action="/api/conversations/{id}/rename">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <input class="rename__input" type="text" name="title" value="{title}" maxlength="{title_max}" required aria-label="Conversation title">
+        <button class="btn btn-ghost btn-sm" type="submit">Rename</button>
+      </form>
+      <form class="delete" method="post" action="/api/conversations/{id}/delete">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button class="btn btn-ghost btn-sm btn-danger" type="submit">Delete</button>
+      </form>
+    </div>
   </div>
   <div class="messages">
 {bubbles}
   </div>
+  {regen}
   <form class="composer" method="post" action="/api/conversations/{id}/messages">
     <input type="hidden" name="csrf_token" value="{csrf}">
     <textarea class="composer__input" name="content" rows="3" maxlength="8000" required placeholder="Ask Familiar about the estate&hellip;"></textarea>
@@ -334,8 +512,10 @@ fn render_thread(conv: &Conversation, messages: &[Message], csrf: &str) -> Strin
         count = messages.len(),
         plural = if messages.len() == 1 { "" } else { "s" },
         bubbles = bubbles,
+        regen = regen,
         id = esc(&conv.id),
         csrf = esc(csrf),
+        title_max = TITLE_MAX_CHARS,
     )
 }
 

@@ -14,6 +14,9 @@
 //! - `GET  /`                                   chat UI: sidebar + active thread + composer
 //! - `POST /api/conversations`                  new chat (CSRF) -> 303 to `/?c={id}`
 //! - `POST /api/conversations/{id}/messages`    send a message (CSRF): store, call Relay, store reply
+//! - `POST /api/conversations/{id}/regenerate`  drop the last assistant turn + re-ask Relay (CSRF)
+//! - `POST /api/conversations/{id}/rename`       rename a conversation (CSRF)
+//! - `POST /api/conversations/{id}/delete`       delete a conversation + its messages (CSRF, owner)
 //! - `GET  /api/conversations/{id}`             JSON history of one conversation
 
 pub mod audit;
@@ -65,6 +68,18 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/messages",
             post(handlers::chat::post_message),
+        )
+        .route(
+            "/api/conversations/{id}/regenerate",
+            post(handlers::chat::regenerate_message),
+        )
+        .route(
+            "/api/conversations/{id}/rename",
+            post(handlers::chat::rename_conversation),
+        )
+        .route(
+            "/api/conversations/{id}/delete",
+            post(handlers::chat::delete_conversation),
         )
         // --- /flows route group: flows + runs (the cascade step-DSL engine) --
         .route("/flows", get(flows::handlers::console::index))
