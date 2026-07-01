@@ -53,7 +53,9 @@ hmac = "0.12"
 sha2 = "0.10"
 # Call to Relay (the sovereign OpenAI-compatible gateway). rustls (NO OpenSSL), JSON helpers.
 # default-features off so no native-tls/openssl is dragged in — the binary stays glibc-only.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `stream` enables `Response::bytes_stream()` so the chat surface can PROXY Relay's native
+# `text/event-stream` token deltas straight to the browser instead of re-chunking a buffered reply.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 # Portable PostgreSQL data layer. Runtime queries only (sqlx::query/Row) — NO compile-time macros,
 # so the build needs NO database. rustls TLS (no openssl). Standard SQL only, so the same
 # statements later run unchanged on FusionDB over pgwire.

@@ -257,11 +257,21 @@ pub async fn post_message(
 /// token-by-token. The chat UI JS consumes it; a non-JS client (or any pre-commit failure) falls
 /// back to [`post_message`].
 ///
-/// STREAMING NOTE: Relay's [`relay::complete`] is one-shot (`stream:false`), so the reply is
-/// computed AND persisted in full BEFORE we start streaming; [`sse_response`] then re-chunks that
-/// final text into token events. Persisting first means an interrupted stream never loses history.
-/// If Relay later exposes a native token stream, only [`sse_response`]'s producer changes — the
-/// stored-history and browser wire contracts stay identical.
+/// STREAMING NOTE: two producers back the SAME browser wire contract (`data: {"t":"…"}` token
+/// events terminated by `data: {"done":true,"c":"…"}`), chosen per request:
+///
+/// - NATIVE (an upstream Relay is reachable): [`relay::open_stream`] sends `stream:true` and Relay
+///   answers an unbuffered `text/event-stream` of OpenAI `chat.completion.chunk` deltas.
+///   [`native_stream_response`] parses each `delta.content`, forwards it to the browser AS IT
+///   ARRIVES, accumulates the full text server-side, and persists the assembled assistant turn when
+///   the stream completes (mid-stream upstream error → persist what accumulated + a clear note).
+/// - FALLBACK (no upstream / a pre-stream Relay failure): the reply is computed AND persisted in
+///   full by the one-shot [`generate_reply`] BEFORE streaming, then [`sse_response`] re-chunks that
+///   final text — byte-identical to the pre-native behavior (an interrupted stream loses nothing
+///   because persistence already happened).
+///
+/// The user turn is persisted up-front on BOTH producers, so a pre-commit guard failure (4xx) never
+/// writes anything and the non-JS client safely retries via [`post_message`].
 pub async fn stream_message(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -318,30 +328,184 @@ pub async fn stream_message(
         return Ok(sse_response(narration, conv.id));
     }
 
-    // 2-4. ask Relay + persist the assistant turn (never a 500 — degrades to the note), then stream
-    //       the persisted reply.
-    let (ok, reply_at, reply) = generate_reply(&state, &conv.id).await?;
-
-    // 5. keep the conversation fresh + auto-title it from the first user turn.
     let title = fresh_title(&conv, &content);
-    state
-        .store
-        .update_conversation(&conv.id, &title, reply_at)
-        .await?;
+    let content_chars = content.chars().count();
 
-    // 6. audit (no prompt/reply content rides the event — only length + outcome + transport).
-    state.audit.emit(AuditEvent::info(
-        "familiar.ask",
-        &sub,
-        &conv.id,
-        &format!(
-            "chars={} relay={} mode=stream",
-            content.chars().count(),
-            if ok { "ok" } else { "unavailable" }
-        ),
-    ));
+    // 2. NATIVE first: open Relay's token stream over the full history (persona + the just-stored
+    //    user turn). If Relay accepts `stream:true` (2xx), proxy the deltas live and persist the
+    //    assembled reply when the stream ends — the store write + audit happen in that producer.
+    let messages = build_messages(&state, &conv.id).await;
+    match relay::open_stream(&state.http, &state.config, &messages).await {
+        Ok(upstream) => Ok(native_stream_response(
+            state.clone(),
+            upstream,
+            conv.id,
+            title,
+            sub,
+            content_chars,
+        )),
+        // 3. FALLBACK: no upstream / a pre-stream Relay failure. Compute + persist the reply in full
+        //    (degrades to the note — never a 500), refresh the conversation, then re-chunk it. This
+        //    arm is byte-identical to the pre-native streaming path.
+        Err(e) => {
+            tracing::warn!(error = %e, conversation = %conv.id, "relay stream unavailable — one-shot fallback");
+            let (ok, reply_at, reply) = generate_reply(&state, &conv.id).await?;
+            state
+                .store
+                .update_conversation(&conv.id, &title, reply_at)
+                .await?;
+            state.audit.emit(AuditEvent::info(
+                "familiar.ask",
+                &sub,
+                &conv.id,
+                &format!(
+                    "chars={content_chars} relay={} mode=stream transport=fallback",
+                    if ok { "ok" } else { "unavailable" }
+                ),
+            ));
+            Ok(sse_response(reply, conv.id))
+        }
+    }
+}
 
-    Ok(sse_response(reply, conv.id))
+/// Suffix appended to a partially-streamed reply when Relay's connection drops MID-STREAM, so the
+/// persisted history makes the interruption explicit (rendered through the same markdown sanitizer
+/// as any assistant turn on the reload). Markdown italic.
+const STREAM_INTERRUPTED_NOTE: &str = "\n\n_[Reply interrupted — the model gateway connection \
+dropped mid-stream. The partial reply above was saved.]_";
+
+/// Stream Relay's NATIVE token deltas to the browser and persist the assembled reply when done.
+///
+/// A spawned producer reads Relay's unbuffered `chat.completion.chunk` SSE body, pulls each
+/// `delta.content` (see [`relay::parse_delta`]), and forwards it as one `data: {"t":"…"}` event —
+/// the SAME framing [`sse_response`] uses, so `chat.js` needs no change. Every fragment is also
+/// accumulated server-side; when the stream ends the assembled reply is persisted as the assistant
+/// turn and the conversation is refreshed EXACTLY like the one-shot path (history is never lost).
+///
+/// Failure handling:
+/// - a MID-STREAM upstream error persists whatever accumulated plus [`STREAM_INTERRUPTED_NOTE`]
+///   (or the graceful unavailable note if nothing arrived) and marks the audit `relay=error`;
+/// - a stream that completes with NO content mirrors the one-shot empty-reply degrade (the note);
+/// - a BROWSER disconnect (the token channel closes) stops forwarding but keeps draining Relay so
+///   the full reply is still persisted — nothing is lost.
+///
+/// The terminal `data: {"done":true,"c":"…"}` event is sent AFTER persistence, so `chat.js`'s
+/// reload always observes the committed, server-sanitized thread.
+fn native_stream_response(
+    state: AppState,
+    upstream: reqwest::Response,
+    conv_id: String,
+    title: String,
+    sub: String,
+    content_chars: usize,
+) -> Response {
+    use axum::body::Bytes;
+    use tokio_stream::StreamExt;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(32);
+    tokio::spawn(async move {
+        let mut stream = Box::pin(upstream.bytes_stream());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut assembled = String::new();
+        let mut browser_alive = true;
+        let mut interrupted = false;
+
+        'outer: while let Some(item) = stream.next().await {
+            let bytes = match item {
+                Ok(b) => b,
+                // Mid-stream transport failure: stop, then persist what we already have below.
+                Err(_) => {
+                    interrupted = true;
+                    break;
+                }
+            };
+            buf.extend_from_slice(&bytes);
+            // An SSE `data:` payload is a single line; process every COMPLETE line and keep any
+            // trailing partial in `buf`. Decoding a whole line is UTF-8 safe even if a chunk split a
+            // multibyte token across a network boundary.
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                let line = line.trim();
+                let Some(payload) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = payload.trim();
+                if payload == "[DONE]" {
+                    break 'outer;
+                }
+                let Some(delta) = relay::parse_delta(payload) else {
+                    continue;
+                };
+                if delta.is_empty() {
+                    continue;
+                }
+                assembled.push_str(&delta);
+                if browser_alive {
+                    let frame = format!("data: {}\n\n", json!({ "t": delta }));
+                    if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                        // Browser gone: keep draining Relay so history is still persisted below.
+                        browser_alive = false;
+                    }
+                }
+            }
+        }
+
+        // Persist the assistant turn EXACTLY like the one-shot path so history is never lost.
+        let assembled = assembled.trim();
+        let (final_text, ok) = if interrupted {
+            if assembled.is_empty() {
+                (UNAVAILABLE_NOTE.to_string(), false)
+            } else {
+                (format!("{assembled}{STREAM_INTERRUPTED_NOTE}"), false)
+            }
+        } else if assembled.is_empty() {
+            // The stream completed but produced no content — mirror the one-shot empty-reply degrade.
+            (UNAVAILABLE_NOTE.to_string(), false)
+        } else {
+            (assembled.to_string(), true)
+        };
+
+        let reply_at = now_secs();
+        if let Err(e) = state
+            .store
+            .add_message(&Message {
+                id: new_id("msg"),
+                conversation_id: conv_id.clone(),
+                role: "assistant".to_string(),
+                content: final_text,
+                created_at: reply_at,
+            })
+            .await
+        {
+            tracing::error!(error = %e, conversation = %conv_id, "stream reply persist failed");
+        }
+        if let Err(e) = state
+            .store
+            .update_conversation(&conv_id, &title, reply_at)
+            .await
+        {
+            tracing::error!(error = %e, conversation = %conv_id, "stream conversation update failed");
+        }
+
+        state.audit.emit(AuditEvent::info(
+            "familiar.ask",
+            &sub,
+            &conv_id,
+            &format!(
+                "chars={content_chars} relay={} mode=stream transport=native",
+                if ok { "ok" } else { "error" }
+            ),
+        ));
+
+        // Reload the canonical, server-sanitized thread (persisted before this event is sent).
+        if browser_alive {
+            let done = format!("data: {}\n\n", json!({ "done": true, "c": conv_id }));
+            let _ = tx.send(Ok(Bytes::from(done))).await;
+        }
+    });
+
+    sse_body_response(rx)
 }
 
 /// Split the final reply into word-sized chunks for the token stream. `split_inclusive` keeps each
@@ -359,7 +523,7 @@ fn chunk_reply(reply: &str) -> Vec<String> {
 /// The reply is ALREADY persisted before this runs, so a mid-stream client disconnect drops the
 /// producer task (the `send` errors) and loses NOTHING from history.
 fn sse_response(reply: String, conv_id: String) -> Response {
-    use axum::body::{Body, Bytes};
+    use axum::body::Bytes;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(32);
     tokio::spawn(async move {
@@ -374,6 +538,18 @@ fn sse_response(reply: String, conv_id: String) -> Response {
         let _ = tx.send(Ok(Bytes::from(done))).await;
     });
 
+    sse_body_response(rx)
+}
+
+/// Wrap a token-event receiver in the shared `text/event-stream` response (content type, no-cache,
+/// and `x-accel-buffering: no` to defeat proxy response buffering so events reach the browser as
+/// they are produced). Both the re-chunk [`sse_response`] and the native [`native_stream_response`]
+/// producers feed this, so the browser wire framing is identical regardless of the source.
+fn sse_body_response(
+    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+) -> Response {
+    use axum::body::Body;
+
     let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     let h = resp.headers_mut();
     h.insert(
@@ -381,7 +557,6 @@ fn sse_response(reply: String, conv_id: String) -> Response {
         HeaderValue::from_static("text/event-stream"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    // Defeat proxy response buffering so events reach the browser as they are produced.
     h.insert(
         HeaderName::from_static("x-accel-buffering"),
         HeaderValue::from_static("no"),
@@ -696,18 +871,27 @@ pub async fn conversation_json(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build the Relay request from the persona system prompt + the conversation's current history,
-/// ask Relay, and persist the assistant turn. Any Relay failure degrades to the persisted
-/// unavailable note — never a 500. Returns `(relay_ok, reply_created_at, reply_text)` so the caller
-/// can refresh `updated_at` AND replay the (already-persisted) reply over SSE. Shared by the send,
-/// regenerate, and stream paths.
-async fn generate_reply(state: &AppState, conv_id: &str) -> Result<(bool, i64, String), AppError> {
+/// Build the Relay chat-completions message array: the persona system prompt followed by the
+/// conversation's current history (oldest-first, incl. the just-stored user turn). Shared by the
+/// one-shot [`generate_reply`] and the native [`stream_message`] producer so both send Relay the
+/// identical context.
+async fn build_messages(state: &AppState, conv_id: &str) -> Vec<ChatMessage> {
     let history = state.store.list_messages(conv_id).await;
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(ChatMessage::new("system", state.config.system_prompt.clone()));
     for m in &history {
         messages.push(ChatMessage::new(m.role.clone(), m.content.clone()));
     }
+    messages
+}
+
+/// Build the Relay request from the persona system prompt + the conversation's current history,
+/// ask Relay, and persist the assistant turn. Any Relay failure degrades to the persisted
+/// unavailable note — never a 500. Returns `(relay_ok, reply_created_at, reply_text)` so the caller
+/// can refresh `updated_at` AND replay the (already-persisted) reply over SSE. Shared by the send,
+/// regenerate, and stream paths.
+async fn generate_reply(state: &AppState, conv_id: &str) -> Result<(bool, i64, String), AppError> {
+    let messages = build_messages(state, conv_id).await;
 
     let (reply, ok) = match relay::complete(&state.http, &state.config, &messages).await {
         Ok(text) => (text, true),
