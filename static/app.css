@@ -592,3 +592,55 @@ pre, .code { font-family:var(--mono); font-size:12.5px; background:var(--surface
 .action-card__link { font-size:12px; color:var(--accent-ink); margin-left:auto; }
 
 @media (max-width:640px){ .log__hash { display:none; } .action-card { max-width:92%; } }
+
+/* ==========================================================================
+   Familiar — progressive-enhancement UI (search, toasts, char counters,
+   streaming caret, in-flight states). Additive on the Odyssey v2 kit; every
+   transition uses the shared 140ms token and the global prefers-reduced-motion
+   rule above neutralizes all motion.
+   ========================================================================== */
+
+/* sidebar conversation search (revealed by JS only) */
+.conv-search { margin:0; }
+.conv-search__input { width:100%; padding:8px 11px; font-size:12.5px; }
+.conv-list__noresults { color:var(--ink-3); font-size:12.5px; padding:8px 6px; margin:0; }
+
+/* in-flight button + invalid input states */
+.btn.is-busy { opacity:.65; cursor:progress; }
+.is-invalid, .is-invalid:focus { border-color:var(--down) !important;
+  box-shadow:0 0 0 4px color-mix(in srgb, var(--down) 22%, transparent) !important; }
+
+/* character counter rendered next to length-limited fields */
+.charcount { align-self:flex-end; font-size:11px; font-weight:500; color:var(--ink-4); letter-spacing:.01em; }
+.charcount--warn { color:var(--warn-ink); }
+
+/* streaming token caret on the live assistant bubble */
+.msg--streaming .msg__body::after { content:""; display:inline-block; width:2px; height:1.05em;
+  margin-left:2px; vertical-align:-2px; background:var(--accent); border-radius:1px;
+  animation:familiar-caret 1s steps(1) infinite; }
+@keyframes familiar-caret { 0%,50%{ opacity:1; } 50.01%,100%{ opacity:0; } }
+
+/* toast host: bottom-centered stack, restrained fade + lift (<=160ms) */
+.toast-host { position:fixed; left:50%; bottom:22px; transform:translateX(-50%);
+  display:flex; flex-direction:column; align-items:center; gap:10px; z-index:60;
+  pointer-events:none; width:max-content; max-width:calc(100vw - 32px); }
+.toast-host .toast { opacity:0; transform:translateY(8px); pointer-events:auto;
+  transition:opacity var(--dur) var(--ease), transform var(--dur) var(--ease); }
+.toast-host .toast.is-in { opacity:1; transform:translateY(0); }
+.toast__dot { width:8px; height:8px; border-radius:50%; background:#6ee7a8; flex:none; }
+.toast--err .toast__dot { background:#fca5a5; }
+.toast__msg { min-width:0; }
+
+/* keep hover/focus-revealed thread actions keyboard reachable + smooth */
+.thread__actions .btn { transition:background var(--dur) var(--ease),
+  color var(--dur) var(--ease), border-color var(--dur) var(--ease); }
+
+/* narrow screens: full-bleed toasts + stacked thread head */
+@media (max-width:720px){
+  .toast-host { left:16px; right:16px; bottom:16px; transform:none; width:auto; max-width:none; }
+  .toast-host .toast { width:100%; }
+  .thread__head { flex-direction:column; align-items:stretch; }
+  .thread__actions { flex-wrap:wrap; }
+  .rename { flex-wrap:wrap; }
+  .rename__input { width:100%; max-width:none; }
+}

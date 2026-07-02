@@ -188,7 +188,8 @@ pub async fn prompts_page(
         .replace("{{TITLE_MAX}}", &PROMPT_TITLE_MAX_CHARS.to_string())
         .replace("{{BODY_MAX}}", &PROMPT_BODY_MAX_CHARS.to_string())
         .replace("{{COUNT}}", &prompts.len().to_string())
-        .replace("{{PROMPTS}}", &render_prompts(&prompts, &csrf));
+        .replace("{{PROMPTS}}", &render_prompts(&prompts, &csrf))
+        .replace("{{SCRIPT}}", CHAT_JS);
     Ok(html_with_cookie(page, set_cookie))
 }
 
@@ -1120,6 +1121,99 @@ pub async fn delete_conversation(
 }
 
 // ---------------------------------------------------------------------------
+// JSON twins of pin / rename / delete — progressive enhancement
+// ---------------------------------------------------------------------------
+//
+// Each mirrors its form handler above EXACTLY — same SSO + double-submit CSRF + owner-scope 404 +
+// audit event + store method — but answers a small JSON envelope instead of a 303 redirect, so the
+// chat UI JS can apply an OPTIMISTIC, no-reload update (rolling back + toasting on any non-2xx). The
+// original form routes are UNCHANGED, so a no-JS client still works via post/redirect/get.
+
+/// `POST /api/conversations/{id}/pin.json` — JSON twin of [`pin_conversation`].
+pub async fn pin_conversation_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let pinned = !conv.pinned;
+    state
+        .store
+        .set_conversation_pinned(&conv.id, pinned)
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.pin",
+        &sub,
+        &conv.id,
+        if pinned { "pinned" } else { "unpinned" },
+    ));
+
+    Ok(Json(json!({ "ok": true, "pinned": pinned })).into_response())
+}
+
+/// `POST /api/conversations/{id}/rename.json` — JSON twin of [`rename_conversation`]. Returns the
+/// server-normalized title so the client renders the same collapsed/capped value it would on reload.
+pub async fn rename_conversation_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<RenameForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let raw = form.title.trim();
+    if raw.is_empty() {
+        return Err(AppError::InvalidRequest("title is required".to_string()));
+    }
+    let title = markdown::derive_title(raw, TITLE_MAX_CHARS);
+
+    state
+        .store
+        .update_conversation(&conv.id, &title, conv.updated_at)
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.rename",
+        &sub,
+        &conv.id,
+        "conversation renamed",
+    ));
+
+    Ok(Json(json!({ "ok": true, "title": title })).into_response())
+}
+
+/// `POST /api/conversations/{id}/delete.json` — JSON twin of [`delete_conversation`].
+pub async fn delete_conversation_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    state.store.delete_conversation(&conv.id).await?;
+    tracing::info!(conversation = %conv.id, "conversation deleted (json)");
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.delete_chat",
+        &sub,
+        &conv.id,
+        "conversation deleted",
+    ));
+
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+// ---------------------------------------------------------------------------
 // POST /api/conversations/{id}/actions/{action_id}/confirm — commit-through-link
 // ---------------------------------------------------------------------------
 
@@ -1471,10 +1565,11 @@ fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
             String::new()
         };
         out.push_str(&format!(
-            r#"<a class="conv-item{active}" href="/?c={id}">
+            r#"<a class="conv-item{active}" href="/?c={id}" data-conv-id="{id}" data-pinned="{pinned}">
   <span class="conv-item__title">{pin}{title}</span>
   <span class="conv-item__time">{time}</span>
 </a>"#,
+            pinned = c.pinned,
             active = if is_active { " conv-item--active" } else { "" },
             id = esc(&c.id),
             pin = pin,
@@ -1533,7 +1628,7 @@ fn render_thread(
     let prompt_picker = render_prompt_picker(prompts);
 
     format!(
-        r#"<div class="thread">
+        r#"<div class="thread" data-conv-id="{id}">
   <div class="thread__head">
     <div class="thread__heading">
       <h1 class="thread__title">{title}</h1>

@@ -15,9 +15,13 @@
       <input type="hidden" name="csrf_token" value="{{CSRF}}">
       <button class="btn btn-primary btn-block" type="submit">+ New chat</button>
     </form>
+    <div class="conv-search" hidden>
+      <input type="search" class="conv-search__input" id="conv-search" placeholder="Search conversations&hellip;" aria-label="Search conversations" autocomplete="off">
+    </div>
     <nav class="conv-list" aria-label="Conversations">
       {{CONVERSATIONS}}
     </nav>
+    <p class="conv-list__noresults" role="status" hidden>No conversations match &ldquo;<span class="conv-list__noresults-q"></span>&rdquo;.</p>
   </aside>
   <section class="chat__main">
     {{MAIN}}
@@ -27,6 +31,7 @@
   <span>HOLDFAST · Familiar</span>
   <span>Answers ride the sovereign model gateway.</span>
 </footer>
+<div class="toast-host" id="toast-host" role="status" aria-live="polite" aria-atomic="false"></div>
 <script>{{SCRIPT}}</script>
 </body>
 </html>

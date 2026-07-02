@@ -22,6 +22,9 @@
 //! - `POST /api/conversations/{id}/regenerate`  drop the last assistant turn + re-ask Relay (CSRF)
 //! - `POST /api/conversations/{id}/rename`       rename a conversation (CSRF)
 //! - `POST /api/conversations/{id}/pin`          pin/unpin a conversation (CSRF, owner)
+//! - `POST /api/conversations/{id}/pin.json`      pin/unpin (JSON twin; optimistic UI)
+//! - `POST /api/conversations/{id}/rename.json`   rename (JSON twin; optimistic UI)
+//! - `POST /api/conversations/{id}/delete.json`   delete (JSON twin; optimistic UI)
 //! - `POST /api/conversations/{id}/customize`    set the per-conversation persona (CSRF, owner)
 //! - `POST /api/conversations/{id}/knowledge`    set conversation reference text (CSRF, owner)
 //! - `POST /api/conversations/{id}/share`        create a public read-only share link (CSRF, owner)
@@ -112,6 +115,21 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/pin",
             post(handlers::chat::pin_conversation),
+        )
+        // JSON twins (progressive enhancement): same guards + audit + store method as the form
+        // routes above, but answer a small JSON envelope so the UI can update optimistically without
+        // a full-page reload. The form routes stay for no-JS clients.
+        .route(
+            "/api/conversations/{id}/pin.json",
+            post(handlers::chat::pin_conversation_json),
+        )
+        .route(
+            "/api/conversations/{id}/rename.json",
+            post(handlers::chat::rename_conversation_json),
+        )
+        .route(
+            "/api/conversations/{id}/delete.json",
+            post(handlers::chat::delete_conversation_json),
         )
         .route(
             "/api/conversations/{id}/customize",
