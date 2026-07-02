@@ -12,6 +12,10 @@
 //! Endpoints:
 //! - `GET  /healthz`                            liveness (container HEALTHCHECK; no auth)
 //! - `GET  /`                                   chat UI: sidebar + active thread + composer
+//! - `GET  /prompts`                            saved prompt template library (SSO)
+//! - `POST /api/prompts`                        create saved prompt (CSRF)
+//! - `POST /api/prompts/{id}`                   update saved prompt (CSRF, owner)
+//! - `POST /api/prompts/{id}/delete`            delete saved prompt (CSRF, owner)
 //! - `POST /api/conversations`                  new chat (CSRF) -> 303 to `/?c={id}`
 //! - `POST /api/conversations/{id}/messages`    send a message (CSRF): store, call Relay, store reply
 //! - `POST /api/conversations/{id}/stream`      send a message (CSRF): store + call Relay, stream the reply (SSE)
@@ -19,6 +23,10 @@
 //! - `POST /api/conversations/{id}/rename`       rename a conversation (CSRF)
 //! - `POST /api/conversations/{id}/pin`          pin/unpin a conversation (CSRF, owner)
 //! - `POST /api/conversations/{id}/customize`    set the per-conversation persona (CSRF, owner)
+//! - `POST /api/conversations/{id}/knowledge`    set conversation reference text (CSRF, owner)
+//! - `POST /api/conversations/{id}/share`        create a public read-only share link (CSRF, owner)
+//! - `POST /api/conversations/{id}/shares/{token}/revoke` revoke a share link (CSRF, owner)
+//! - `GET  /share/{token}`                       public read-only shared transcript (no SSO)
 //! - `GET  /api/conversations/{id}/export`       Markdown transcript download (owner)
 //! - `POST /api/conversations/{id}/delete`       delete a conversation + its messages (CSRF, owner)
 //! - `GET  /api/conversations/{id}`             JSON history of one conversation
@@ -67,7 +75,18 @@ pub fn app(state: AppState) -> Router {
         .route("/healthz", get(handlers::health::healthz))
         // --- /chat route group: conversations + messages ---------------------
         .route("/", get(handlers::chat::index))
-        .route("/api/conversations", post(handlers::chat::create_conversation))
+        .route("/prompts", get(handlers::chat::prompts_page))
+        .route("/share/{token}", get(handlers::chat::public_share))
+        .route("/api/prompts", post(handlers::chat::create_prompt))
+        .route("/api/prompts/{id}", post(handlers::chat::update_prompt))
+        .route(
+            "/api/prompts/{id}/delete",
+            post(handlers::chat::delete_prompt),
+        )
+        .route(
+            "/api/conversations",
+            post(handlers::chat::create_conversation),
+        )
         .route(
             "/api/conversations/{id}",
             get(handlers::chat::conversation_json),
@@ -99,6 +118,18 @@ pub fn app(state: AppState) -> Router {
             post(handlers::chat::customize_conversation),
         )
         .route(
+            "/api/conversations/{id}/knowledge",
+            post(handlers::chat::update_conversation_knowledge),
+        )
+        .route(
+            "/api/conversations/{id}/share",
+            post(handlers::chat::create_conversation_share),
+        )
+        .route(
+            "/api/conversations/{id}/shares/{token}/revoke",
+            post(handlers::chat::revoke_conversation_share),
+        )
+        .route(
             "/api/conversations/{id}/export",
             get(handlers::chat::export_conversation),
         )
@@ -120,7 +151,10 @@ pub fn app(state: AppState) -> Router {
         // --- /flows route group: flows + runs (the cascade step-DSL engine) --
         .route("/flows", get(flows::handlers::console::index))
         .route("/api/flows", post(flows::handlers::console::create_flow))
-        .route("/api/flows/{id}/run", post(flows::handlers::console::run_flow))
+        .route(
+            "/api/flows/{id}/run",
+            post(flows::handlers::console::run_flow),
+        )
         .route("/flows/run/{id}", get(flows::handlers::runs::view))
         // Reject a forged gateway identity (spoofed X-Auth-* from a rogue in-network peer):
         // when GATEWAY_HMAC_KEY is set, an injected identity MUST carry a valid X-Auth-Sig.
@@ -194,7 +228,9 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
         "postgres" => {
             let database_url = env_nonempty("FAMILIAR_DATABASE_URL")
                 .or_else(|| env_nonempty("DATABASE_URL"))
-                .ok_or_else(|| "FAMILIAR_STORE=postgres requires FAMILIAR_DATABASE_URL".to_string())?;
+                .ok_or_else(|| {
+                    "FAMILIAR_STORE=postgres requires FAMILIAR_DATABASE_URL".to_string()
+                })?;
             tracing::info!("FAMILIAR_STORE=postgres — connecting to database");
             let pg = PgStore::connect(&database_url)
                 .await
@@ -224,7 +260,11 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
             store = Arc::new(InMemoryStore::new());
             flows = Arc::new(crate::flows::store::InMemoryFlowStore::new());
         }
-        other => return Err(format!("unknown FAMILIAR_STORE={other} (use memory|postgres)")),
+        other => {
+            return Err(format!(
+                "unknown FAMILIAR_STORE={other} (use memory|postgres)"
+            ))
+        }
     };
 
     tracing::info!(store = %store_kind, "durability posture");

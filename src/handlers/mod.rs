@@ -36,6 +36,9 @@ const CHAT_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="cur
 /// Nav icon (Flows) — Lucide-style "workflow" (two nodes joined by an elbow).
 const FLOWS_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/><path d="M6.75 10.5v3a3 3 0 0 0 3 3h3.75"/></svg>"##;
 
+/// Nav icon (Prompts) — Lucide-style "library".
+const PROMPTS_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></svg>"##;
+
 /// "All apps" grid glyph — Lucide-style "layout-grid".
 const GRID_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>"##;
 
@@ -113,7 +116,7 @@ pub fn appbar(active: &str, email: &str) -> String {
     <span class="app-tile" style="--app:{app};--app-soft:{app_soft}" aria-hidden="true">{sparkles}</span>
     <span class="appbar__name"><b>Familiar</b><span>ami.w33d.xyz</span></span>
   </a>
-  <nav class="appbar__nav" aria-label="Console surfaces">{chat_nav}{flows_nav}</nav>
+  <nav class="appbar__nav" aria-label="Console surfaces">{chat_nav}{prompts_nav}{flows_nav}</nav>
   <div class="appbar__spacer"></div>
   <div class="appbar__right">
     <a class="iconbtn" href="https://w33d.xyz" title="All apps" aria-label="All apps">{grid}</a>
@@ -136,6 +139,7 @@ pub fn appbar(active: &str, email: &str) -> String {
         app_soft = APP_ACCENT_SOFT,
         sparkles = SPARKLES_SVG,
         chat_nav = nav_item("/", "Chat", "chat", CHAT_ICON_SVG),
+        prompts_nav = nav_item("/prompts", "Prompts", "prompts", PROMPTS_ICON_SVG),
         flows_nav = nav_item("/flows", "Flows", "flows", FLOWS_ICON_SVG),
         grid = GRID_ICON_SVG,
         avatar = avatar_html,

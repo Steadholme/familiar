@@ -22,15 +22,20 @@ use crate::actions::{self, SiblingLinks};
 use crate::audit::AuditEvent;
 use crate::auth;
 use crate::config::{
-    persona_preset, PERSONA_PRESETS, SYSTEM_PROMPT_MAX_CHARS, TITLE_MAX_CHARS, TITLE_MAX_WORDS,
+    persona_preset, KNOWLEDGE_MAX_CHARS, PERSONA_PRESETS, PROMPT_BODY_MAX_CHARS,
+    PROMPT_TITLE_MAX_CHARS, SYSTEM_PROMPT_MAX_CHARS, TITLE_MAX_CHARS, TITLE_MAX_WORDS,
 };
 use crate::error::AppError;
 use crate::handlers::{appbar, esc, fmt_time, APP_CSS, SHIELD_SVG};
 use crate::relay::{self, ChatMessage};
-use crate::store::{Conversation, Message, ProposedAction, ACTION_PROPOSED};
+use crate::store::{
+    Conversation, ConversationShare, Message, PromptTemplate, ProposedAction, ACTION_PROPOSED,
+};
 use crate::{markdown, new_id, now_secs, AppState};
 
 const CHAT_HTML: &str = include_str!("../../templates/chat.html");
+const PROMPTS_HTML: &str = include_str!("../../templates/prompts.html");
+const SHARE_HTML: &str = include_str!("../../templates/share.html");
 
 /// Progressive-enhancement client that streams the assistant reply over SSE and degrades to the
 /// native one-shot POST. Inlined into the page (no separate static route), mirroring `APP_CSS`.
@@ -95,6 +100,26 @@ pub struct CustomizeForm {
     pub csrf_token: String,
 }
 
+/// Knowledge form body: optional reference text + CSRF. Empty clears the block.
+#[derive(Debug, Deserialize)]
+pub struct KnowledgeForm {
+    #[serde(default)]
+    pub knowledge: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+/// Prompt-library form body: title + body + CSRF.
+#[derive(Debug, Deserialize)]
+pub struct PromptForm {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
 // ---------------------------------------------------------------------------
 // GET / — the chat UI
 // ---------------------------------------------------------------------------
@@ -120,13 +145,15 @@ pub async fn index(
         None => convs.first().cloned(),
     };
 
+    let prompts = state.store.list_prompts(&sub).await;
     let sidebar = render_sidebar(&convs, active.as_ref().map(|c| c.id.as_str()));
 
     let main = match &active {
         Some(conv) => {
             let messages = state.store.list_messages(&conv.id).await;
             let actions = state.store.list_actions(&conv.id).await;
-            render_thread(conv, &messages, &actions, &csrf)
+            let shares = state.store.list_conversation_shares(&conv.id).await;
+            render_thread(conv, &messages, &actions, &shares, &prompts, &csrf)
         }
         None => render_empty(&csrf),
     };
@@ -140,6 +167,96 @@ pub async fn index(
         .replace("{{SCRIPT}}", CHAT_JS);
 
     Ok(html_with_cookie(page, set_cookie))
+}
+
+// ---------------------------------------------------------------------------
+// GET /prompts + POST /api/prompts* — saved prompt library
+// ---------------------------------------------------------------------------
+
+/// `GET /prompts` — manage the signed-in user's saved reusable prompt templates.
+pub async fn prompts_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let (sub, email) = auth::require_user(&headers)?;
+    let (csrf, set_cookie) = auth::ensure_csrf(&headers);
+    let prompts = state.store.list_prompts(&sub).await;
+    let page = PROMPTS_HTML
+        .replace("{{CSS}}", APP_CSS)
+        .replace("{{TOPBAR}}", &appbar("prompts", &email))
+        .replace("{{CSRF}}", &esc(&csrf))
+        .replace("{{TITLE_MAX}}", &PROMPT_TITLE_MAX_CHARS.to_string())
+        .replace("{{BODY_MAX}}", &PROMPT_BODY_MAX_CHARS.to_string())
+        .replace("{{COUNT}}", &prompts.len().to_string())
+        .replace("{{PROMPTS}}", &render_prompts(&prompts, &csrf));
+    Ok(html_with_cookie(page, set_cookie))
+}
+
+/// `POST /api/prompts` — create a prompt template owned by the signed-in subject.
+pub async fn create_prompt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PromptForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let (title, body) = normalize_prompt_form(&form)?;
+    let prompt = PromptTemplate {
+        id: new_id("prompt"),
+        owner_sub: sub.clone(),
+        title,
+        body,
+        created_at: now_secs(),
+    };
+    state.store.create_prompt(&prompt).await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.prompt_create",
+        &sub,
+        &prompt.id,
+        "prompt created",
+    ));
+    Ok(redirect("/prompts"))
+}
+
+/// `POST /api/prompts/{id}` — update one owned prompt template.
+pub async fn update_prompt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<PromptForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let prompt = owned_prompt(&state, &id, &sub).await?;
+    let (title, body) = normalize_prompt_form(&form)?;
+    state.store.update_prompt(&prompt.id, &title, &body).await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.prompt_update",
+        &sub,
+        &prompt.id,
+        "prompt updated",
+    ));
+    Ok(redirect("/prompts"))
+}
+
+/// `POST /api/prompts/{id}/delete` — delete one owned prompt template.
+pub async fn delete_prompt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let prompt = owned_prompt(&state, &id, &sub).await?;
+    state.store.delete_prompt(&prompt.id).await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.prompt_delete",
+        &sub,
+        &prompt.id,
+        "prompt deleted",
+    ));
+    Ok(redirect("/prompts"))
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +279,7 @@ pub async fn create_conversation(
         title: "New chat".to_string(),
         pinned: false,
         system_prompt: String::new(),
+        knowledge: String::new(),
         created_at: now,
         updated_at: now,
     };
@@ -256,7 +374,11 @@ pub async fn post_message(
         "familiar.ask",
         &sub,
         &conv.id,
-        &format!("chars={} relay={}", content.chars().count(), if ok { "ok" } else { "unavailable" }),
+        &format!(
+            "chars={} relay={}",
+            content.chars().count(),
+            if ok { "ok" } else { "unavailable" }
+        ),
     ));
 
     Ok(redirect(&format!("/?c={}", conv.id)))
@@ -610,9 +732,10 @@ async fn propose_action(
     intent: &actions::Intent,
 ) -> Result<(i64, String), AppError> {
     // Draft the body via Relay (single-shot); degrade to the deterministic fallback on failure.
-    let model_text = relay::complete_prompt(&state.http, &state.config, &actions::draft_prompt(intent))
-        .await
-        .ok();
+    let model_text =
+        relay::complete_prompt(&state.http, &state.config, &actions::draft_prompt(intent))
+            .await
+            .ok();
     let draft = actions::build_draft(intent, model_text.as_deref());
     let link = actions::deep_link(&sibling_links(state), &draft);
 
@@ -706,7 +829,11 @@ pub async fn regenerate_message(
         Some(last) if last.role == "assistant" => {
             state.store.delete_message(&last.id).await?;
         }
-        _ => return Err(AppError::InvalidRequest("nothing to regenerate".to_string())),
+        _ => {
+            return Err(AppError::InvalidRequest(
+                "nothing to regenerate".to_string(),
+            ))
+        }
     }
 
     let (ok, reply_at, _reply) = generate_reply(&state, &conv.id).await?;
@@ -781,7 +908,10 @@ pub async fn pin_conversation(
     let conv = owned_conversation(&state, &id, &sub).await?;
 
     let pinned = !conv.pinned;
-    state.store.set_conversation_pinned(&conv.id, pinned).await?;
+    state
+        .store
+        .set_conversation_pinned(&conv.id, pinned)
+        .await?;
 
     state.audit.emit(AuditEvent::notice(
         "familiar.pin",
@@ -839,6 +969,125 @@ pub async fn customize_conversation(
     ));
 
     Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/knowledge — set lightweight reference context
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/knowledge` — set (or clear) a conversation's lightweight reference
+/// block. Owner-scoped, CSRF-guarded, length-capped, and injected into Relay as an extra system
+/// message after the persona and before history.
+pub async fn update_conversation_knowledge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<KnowledgeForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let knowledge = form
+        .knowledge
+        .trim()
+        .chars()
+        .take(KNOWLEDGE_MAX_CHARS)
+        .collect::<String>();
+    state
+        .store
+        .set_conversation_knowledge(&conv.id, &knowledge)
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.knowledge",
+        &sub,
+        &conv.id,
+        &format!("knowledge_chars={}", knowledge.chars().count()),
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/share — public read-only conversation shares
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/share` — create a public read-only share token for one owned
+/// conversation. The public route is `GET /share/{token}` and reads the current transcript snapshot.
+pub async fn create_conversation_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let share = ConversationShare {
+        token: new_id("share"),
+        conversation_id: conv.id.clone(),
+        created_at: now_secs(),
+        revoked: false,
+    };
+    state.store.create_conversation_share(&share).await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.share_create",
+        &sub,
+        &conv.id,
+        "share created",
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+/// `POST /api/conversations/{id}/shares/{token}/revoke` — revoke one owned share token.
+pub async fn revoke_conversation_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, token)): Path<(String, String)>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+    let share = state
+        .store
+        .get_conversation_share(&token)
+        .await
+        .filter(|s| s.conversation_id == conv.id)
+        .ok_or_else(|| AppError::NotFound("no such share".to_string()))?;
+
+    state.store.revoke_conversation_share(&share.token).await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.share_revoke",
+        &sub,
+        &conv.id,
+        "share revoked",
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+/// `GET /share/{token}` — public, no-SSO, read-only HTML snapshot of the current transcript.
+pub async fn public_share(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, AppError> {
+    let share = state
+        .store
+        .get_conversation_share(&token)
+        .await
+        .filter(|s| !s.revoked)
+        .ok_or_else(|| AppError::NotFound("no such share".to_string()))?;
+    let conv = state
+        .store
+        .get_conversation(&share.conversation_id)
+        .await
+        .ok_or_else(|| AppError::NotFound("no such conversation".to_string()))?;
+    let messages = state.store.list_messages(&conv.id).await;
+    Ok(Html(render_public_share(&conv, &messages, &share)).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +1203,7 @@ pub async fn conversation_json(
         "updated_at": conv.updated_at,
         "pinned": conv.pinned,
         "system_prompt": conv.system_prompt,
+        "knowledge": conv.knowledge,
         "messages": messages.iter().map(|m| json!({
             "id": m.id,
             "role": m.role,
@@ -1018,13 +1268,24 @@ fn render_transcript_markdown(conv: &Conversation, messages: &[Message]) -> Stri
     if !conv.system_prompt.trim().is_empty() {
         out.push_str(&format!("\n> **Persona:** {}\n", conv.system_prompt.trim()));
     }
+    if !conv.knowledge.trim().is_empty() {
+        out.push_str(&format!(
+            "\n> **Knowledge:** {} chars attached\n",
+            conv.knowledge.trim().chars().count()
+        ));
+    }
     for m in messages {
         let who = match m.role.as_str() {
             "assistant" => "Familiar",
             "system" => "System",
             _ => "You",
         };
-        out.push_str(&format!("\n## {} · {}\n\n{}\n", who, fmt_time(m.created_at), m.content));
+        out.push_str(&format!(
+            "\n## {} · {}\n\n{}\n",
+            who,
+            fmt_time(m.created_at),
+            m.content
+        ));
     }
     out
 }
@@ -1034,7 +1295,13 @@ fn render_transcript_markdown(conv: &Conversation, messages: &[Message]) -> Stri
 fn export_filename(conv_id: &str) -> String {
     let slug: String = conv_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("familiar-{slug}.md")
 }
@@ -1044,30 +1311,43 @@ fn export_filename(conv_id: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Build the Relay chat-completions message array: the global persona system prompt, then the
-/// conversation's OPTIONAL per-conversation persona (when set), then its current history (oldest-
-/// first, incl. the just-stored user turn). Shared by the one-shot [`generate_reply`] and the
-/// native [`stream_message`] producer so both send Relay the identical context.
+/// conversation's OPTIONAL per-conversation persona, then OPTIONAL lightweight knowledge, then its
+/// current history (oldest-first, incl. the just-stored user turn). Shared by the one-shot
+/// [`generate_reply`] and the native [`stream_message`] producer so both send Relay the identical
+/// context.
 async fn build_messages(state: &AppState, conv_id: &str) -> Vec<ChatMessage> {
     let history = state.store.list_messages(conv_id).await;
-    let persona = state
+    let (persona, knowledge) = state
         .store
         .get_conversation(conv_id)
         .await
-        .map(|c| c.system_prompt)
+        .map(|c| (c.system_prompt, c.knowledge))
         .unwrap_or_default();
-    assemble_messages(&state.config.system_prompt, &persona, &history)
+    assemble_messages(&state.config.system_prompt, &persona, &knowledge, &history)
 }
 
-/// Assemble the Relay message array from the base system prompt, an optional per-conversation
-/// persona, and the history. Pure (no I/O) so the prepend rule is unit-testable: an empty persona
-/// reproduces today's behavior EXACTLY (only the base system message), a non-empty persona is added
-/// as a second `system` message right after the base one.
-fn assemble_messages(base_system: &str, persona: &str, history: &[Message]) -> Vec<ChatMessage> {
+/// Assemble the Relay message array from the base system prompt, optional per-conversation persona,
+/// optional knowledge, and the history. Pure (no I/O) so the prepend rule is unit-testable: empty
+/// persona + knowledge reproduces today's behavior EXACTLY (only the base system message), while
+/// non-empty knowledge is added after persona and before history.
+fn assemble_messages(
+    base_system: &str,
+    persona: &str,
+    knowledge: &str,
+    history: &[Message],
+) -> Vec<ChatMessage> {
     let persona = persona.trim();
-    let mut messages = Vec::with_capacity(history.len() + 2);
+    let knowledge = knowledge.trim();
+    let mut messages = Vec::with_capacity(history.len() + 3);
     messages.push(ChatMessage::new("system", base_system.to_string()));
     if !persona.is_empty() {
         messages.push(ChatMessage::new("system", persona.to_string()));
+    }
+    if !knowledge.is_empty() {
+        messages.push(ChatMessage::new(
+            "system",
+            format!("Reference text for this conversation:\n\n{knowledge}"),
+        ));
     }
     for m in history {
         messages.push(ChatMessage::new(m.role.clone(), m.content.clone()));
@@ -1120,6 +1400,38 @@ async fn owned_conversation(
         .ok_or_else(|| AppError::NotFound("no such conversation".to_string()))
 }
 
+/// Fetch a prompt template that `sub` owns, or a 404 covering unknown ids and non-owners.
+async fn owned_prompt(state: &AppState, id: &str, sub: &str) -> Result<PromptTemplate, AppError> {
+    state
+        .store
+        .get_prompt(id)
+        .await
+        .filter(|p| p.owner_sub == sub)
+        .ok_or_else(|| AppError::NotFound("no such prompt".to_string()))
+}
+
+/// Validate and normalize prompt form fields: title is single-line/capped; body is trimmed/capped.
+fn normalize_prompt_form(form: &PromptForm) -> Result<(String, String), AppError> {
+    if form.title.trim().is_empty() {
+        return Err(AppError::InvalidRequest(
+            "prompt title is required".to_string(),
+        ));
+    }
+    if form.body.trim().is_empty() {
+        return Err(AppError::InvalidRequest(
+            "prompt body is required".to_string(),
+        ));
+    }
+    let title = markdown::derive_title(form.title.trim(), PROMPT_TITLE_MAX_CHARS);
+    let body = form
+        .body
+        .trim()
+        .chars()
+        .take(PROMPT_BODY_MAX_CHARS)
+        .collect::<String>();
+    Ok((title, body))
+}
+
 /// Fetch a proposed action AND its owning conversation, scoped to `sub`. A `NotFound` covers an
 /// unknown conversation/action, a non-owner, and an action that does not belong to `{id}` — so
 /// existence never leaks across users or conversations.
@@ -1152,7 +1464,9 @@ fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
     for c in convs {
         let is_active = active_id == Some(c.id.as_str());
         let pin = if c.pinned {
-            format!(r#"<span class="conv-item__pin" title="Pinned" aria-label="Pinned">{PIN_SVG}</span>"#)
+            format!(
+                r#"<span class="conv-item__pin" title="Pinned" aria-label="Pinned">{PIN_SVG}</span>"#
+            )
         } else {
             String::new()
         };
@@ -1177,6 +1491,8 @@ fn render_thread(
     conv: &Conversation,
     messages: &[Message],
     actions: &[ProposedAction],
+    shares: &[ConversationShare],
+    prompts: &[PromptTemplate],
     csrf: &str,
 ) -> String {
     let bubbles = if messages.is_empty() {
@@ -1212,6 +1528,9 @@ fn render_thread(
 
     let pin_label = if conv.pinned { "Unpin" } else { "Pin" };
     let customize = render_customize(conv, csrf);
+    let knowledge = render_knowledge(conv, csrf);
+    let share_controls = render_share_controls(conv, shares, csrf);
+    let prompt_picker = render_prompt_picker(prompts);
 
     format!(
         r#"<div class="thread">
@@ -1226,31 +1545,33 @@ fn render_thread(
         <input class="rename__input" type="text" name="title" value="{title}" maxlength="{title_max}" required aria-label="Conversation title">
         <button class="btn btn-ghost btn-sm" type="submit">Rename</button>
       </form>
-      <form class="pin" method="post" action="/api/conversations/{id}/pin">
-        <input type="hidden" name="csrf_token" value="{csrf}">
-        <button class="btn btn-ghost btn-sm" type="submit">{pin_label}</button>
-      </form>
-      <a class="btn btn-ghost btn-sm" href="/api/conversations/{id}/export">Export</a>
+	      <form class="pin" method="post" action="/api/conversations/{id}/pin">
+	        <input type="hidden" name="csrf_token" value="{csrf}">
+	        <button class="btn btn-ghost btn-sm" type="submit">{pin_label}</button>
+	      </form>
+	      <a class="btn btn-ghost btn-sm" href="/api/conversations/{id}/export">Export</a>
       <form class="delete" method="post" action="/api/conversations/{id}/delete">
         <input type="hidden" name="csrf_token" value="{csrf}">
         <button class="btn btn-ghost btn-sm btn-danger" type="submit">Delete</button>
       </form>
-    </div>
-  </div>
-  {customize}
-  <div class="messages">
-{bubbles}
-  </div>
+	    </div>
+	  </div>
+	  {customize}
+	  {knowledge}
+	  {share_controls}
+	  <div class="messages">
+	{bubbles}
+	  </div>
   {cards}
   {regen}
   <form class="composer" method="post" action="/api/conversations/{id}/messages">
     <input type="hidden" name="csrf_token" value="{csrf}">
-    <textarea class="composer__input" name="content" rows="3" maxlength="8000" required placeholder="Ask Familiar about the estate&hellip;"></textarea>
-    <div class="composer__actions">
-      <span class="composer__hint">Familiar answers over the sovereign model gateway.</span>
-      <div class="composer__buttons">
-        <button class="btn btn-ghost composer__stop" type="button" hidden>Stop</button>
-        <button class="btn btn-primary composer__send" type="submit">Send</button>
+	    <textarea class="composer__input" name="content" rows="3" maxlength="8000" required placeholder="Ask Familiar about the estate&hellip;"></textarea>
+	    <div class="composer__actions">
+	      {prompt_picker}
+	      <div class="composer__buttons">
+	        <button class="btn btn-ghost composer__stop" type="button" hidden>Stop</button>
+	        <button class="btn btn-primary composer__send" type="submit">Send</button>
       </div>
     </div>
   </form>
@@ -1259,10 +1580,13 @@ fn render_thread(
         count = messages.len(),
         plural = if messages.len() == 1 { "" } else { "s" },
         customize = customize,
+        knowledge = knowledge,
+        share_controls = share_controls,
         pin_label = pin_label,
         bubbles = bubbles,
         cards = cards,
         regen = regen,
+        prompt_picker = prompt_picker,
         id = esc(&conv.id),
         csrf = esc(csrf),
         title_max = TITLE_MAX_CHARS,
@@ -1318,6 +1642,202 @@ fn render_customize(conv: &Conversation, csrf: &str) -> String {
         csrf = esc(csrf),
         max = SYSTEM_PROMPT_MAX_CHARS,
         persona = esc(&conv.system_prompt),
+    )
+}
+
+/// Render the lightweight per-conversation knowledge panel.
+fn render_knowledge(conv: &Conversation, csrf: &str) -> String {
+    let has_knowledge = !conv.knowledge.trim().is_empty();
+    format!(
+        r#"<details class="knowledge"{open}>
+    <summary class="knowledge__summary">Knowledge{badge}</summary>
+    <form class="knowledge__form" method="post" action="/api/conversations/{id}/knowledge">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <textarea class="knowledge__input" name="knowledge" rows="4" maxlength="{max}" placeholder="Reference text Familiar should use in this conversation&hellip;" aria-label="Conversation knowledge">{knowledge}</textarea>
+      <div class="knowledge__actions">
+        <span class="knowledge__hint">Injected as reference context before the chat history. Empty clears it.</span>
+        <button class="btn btn-ghost btn-sm" type="submit">Save knowledge</button>
+      </div>
+    </form>
+  </details>"#,
+        open = if has_knowledge { " open" } else { "" },
+        badge = if has_knowledge {
+            r#" <span class="pill pill-accent">Active</span>"#
+        } else {
+            ""
+        },
+        id = esc(&conv.id),
+        csrf = esc(csrf),
+        max = KNOWLEDGE_MAX_CHARS,
+        knowledge = esc(&conv.knowledge),
+    )
+}
+
+/// Render the owner-only share controls for the active conversation.
+fn render_share_controls(conv: &Conversation, shares: &[ConversationShare], csrf: &str) -> String {
+    let active: Vec<&ConversationShare> = shares.iter().filter(|s| !s.revoked).collect();
+    let links = if active.is_empty() {
+        r#"<p class="sharebox__empty">No active share links.</p>"#.to_string()
+    } else {
+        active
+            .iter()
+            .map(|s| {
+                let path = format!("/share/{}", s.token);
+                format!(
+                    r#"<div class="sharebox__link">
+      <a href="{path}" target="_blank" rel="noopener noreferrer">{path}</a>
+      <form method="post" action="/api/conversations/{id}/shares/{token}/revoke">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button class="btn btn-ghost btn-sm btn-danger" type="submit">Revoke</button>
+      </form>
+    </div>"#,
+                    path = esc(&path),
+                    id = esc(&conv.id),
+                    token = esc(&s.token),
+                    csrf = esc(csrf),
+                )
+            })
+            .collect::<String>()
+    };
+
+    format!(
+        r#"<details class="sharebox"{open}>
+    <summary class="sharebox__summary">Share conversation{badge}</summary>
+    <div class="sharebox__body">
+      <form class="sharebox__create" method="post" action="/api/conversations/{id}/share">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button class="btn btn-ghost btn-sm" type="submit">Create share link</button>
+      </form>
+      <div class="sharebox__links">{links}</div>
+    </div>
+  </details>"#,
+        open = if active.is_empty() { "" } else { " open" },
+        badge = if active.is_empty() {
+            ""
+        } else {
+            r#" <span class="pill pill-accent">Active</span>"#
+        },
+        id = esc(&conv.id),
+        csrf = esc(csrf),
+        links = links,
+    )
+}
+
+/// Render the prompt insert control inside the composer.
+fn render_prompt_picker(prompts: &[PromptTemplate]) -> String {
+    if prompts.is_empty() {
+        return r#"<div class="prompt-picker"><a class="btn btn-ghost btn-sm" href="/prompts">Prompts</a><span class="composer__hint">Familiar answers over the sovereign model gateway.</span></div>"#.to_string();
+    }
+
+    let mut options = String::new();
+    let mut bodies = String::new();
+    for p in prompts {
+        options.push_str(&format!(
+            r#"<option value="{id}">{title}</option>"#,
+            id = esc(&p.id),
+            title = esc(&p.title),
+        ));
+        bodies.push_str(&format!(
+            r#"<div data-prompt-id="{id}">{body}</div>"#,
+            id = esc(&p.id),
+            body = esc(&p.body),
+        ));
+    }
+
+    format!(
+        r#"<div class="prompt-picker">
+      <select class="prompt-picker__select" aria-label="Saved prompts">{options}</select>
+      <button class="btn btn-ghost btn-sm prompt-picker__insert" type="button">Insert</button>
+      <a class="btn btn-ghost btn-sm" href="/prompts">Prompts</a>
+      <div class="prompt-picker__bodies" hidden>{bodies}</div>
+    </div>"#,
+        options = options,
+        bodies = bodies,
+    )
+}
+
+/// Render all saved prompts on the prompt-library page.
+fn render_prompts(prompts: &[PromptTemplate], csrf: &str) -> String {
+    if prompts.is_empty() {
+        return r#"<div class="prompt-card prompt-card--empty">No saved prompts yet.</div>"#
+            .to_string();
+    }
+
+    prompts
+        .iter()
+        .map(|p| {
+            format!(
+                r#"<article class="prompt-card">
+  <form class="prompt-card__form" method="post" action="/api/prompts/{id}">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <label class="prompt-editor__label" for="{id}-title">Title</label>
+    <input id="{id}-title" class="prompt-editor__input" type="text" name="title" value="{title}" maxlength="{title_max}" required>
+    <label class="prompt-editor__label" for="{id}-body">Body</label>
+    <textarea id="{id}-body" class="prompt-editor__textarea" name="body" rows="6" maxlength="{body_max}" required>{body}</textarea>
+    <div class="prompt-card__actions">
+      <span class="prompt-card__meta">Saved {created}</span>
+      <button class="btn btn-ghost btn-sm" type="submit">Update</button>
+    </div>
+  </form>
+  <form class="prompt-card__delete" method="post" action="/api/prompts/{id}/delete">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <button class="btn btn-ghost btn-sm btn-danger" type="submit">Delete</button>
+  </form>
+</article>"#,
+                id = esc(&p.id),
+                csrf = esc(csrf),
+                title = esc(&p.title),
+                body = esc(&p.body),
+                created = esc(&fmt_time(p.created_at)),
+                title_max = PROMPT_TITLE_MAX_CHARS,
+                body_max = PROMPT_BODY_MAX_CHARS,
+            )
+        })
+        .collect::<String>()
+}
+
+/// Public no-SSO share page. All conversation/message text is escaped text, not rendered markdown.
+fn render_public_share(
+    conv: &Conversation,
+    messages: &[Message],
+    share: &ConversationShare,
+) -> String {
+    let bubbles = if messages.is_empty() {
+        r#"<div class="thread__hint">No messages in this shared conversation.</div>"#.to_string()
+    } else {
+        messages.iter().map(render_share_bubble).collect::<String>()
+    };
+    let meta = format!(
+        "{} message{} · shared {}",
+        messages.len(),
+        if messages.len() == 1 { "" } else { "s" },
+        fmt_time(share.created_at)
+    );
+    SHARE_HTML
+        .replace("{{CSS}}", APP_CSS)
+        .replace("{{GLYPH}}", SHIELD_SVG)
+        .replace("{{TITLE}}", &esc(&conv.title))
+        .replace("{{META}}", &esc(&meta))
+        .replace("{{MESSAGES}}", &bubbles)
+}
+
+fn render_share_bubble(m: &Message) -> String {
+    let (role_class, role_label) = if m.role == "assistant" {
+        ("assistant", "Familiar")
+    } else if m.role == "system" {
+        ("system", "System")
+    } else {
+        ("user", "You")
+    };
+    format!(
+        r#"<div class="msg msg--{cls}">
+  <div class="msg__meta"><span class="msg__role">{label}</span><span class="msg__time">{time}</span></div>
+  <div class="msg__body"><p>{body}</p></div>
+</div>"#,
+        cls = role_class,
+        label = role_label,
+        time = esc(&fmt_time(m.created_at)),
+        body = esc(&m.content),
     )
 }
 
@@ -1459,6 +1979,7 @@ mod tests {
             title: title.to_string(),
             pinned: false,
             system_prompt: persona.to_string(),
+            knowledge: String::new(),
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
         }
@@ -1469,7 +1990,7 @@ mod tests {
     #[test]
     fn assemble_messages_without_persona_matches_legacy() {
         let history = [msg("user", "hi", 1), msg("assistant", "hello", 2)];
-        let out = assemble_messages("BASE", "   ", &history);
+        let out = assemble_messages("BASE", "   ", "   ", &history);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].role, "system");
         assert_eq!(out[0].content, "BASE");
@@ -1482,7 +2003,7 @@ mod tests {
     #[test]
     fn assemble_messages_prepends_persona() {
         let history = [msg("user", "hi", 1)];
-        let out = assemble_messages("BASE", "Answer as a pirate.", &history);
+        let out = assemble_messages("BASE", "Answer as a pirate.", "", &history);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].role, "system");
         assert_eq!(out[0].content, "BASE");
@@ -1490,6 +2011,20 @@ mod tests {
         assert_eq!(out[1].content, "Answer as a pirate.");
         assert_eq!(out[2].role, "user");
         assert_eq!(out[2].content, "hi");
+    }
+
+    /// Knowledge is inserted as an additional system message after persona and before history.
+    #[test]
+    fn assemble_messages_prepends_knowledge_after_persona() {
+        let history = [msg("user", "what is prod?", 1)];
+        let out = assemble_messages("BASE", "Be terse.", "prod = blue cluster", &history);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].content, "BASE");
+        assert_eq!(out[1].content, "Be terse.");
+        assert_eq!(out[2].role, "system");
+        assert!(out[2].content.contains("Reference text"));
+        assert!(out[2].content.contains("prod = blue cluster"));
+        assert_eq!(out[3].role, "user");
     }
 
     /// The transcript is Markdown: a title heading, a per-message section for each role, and the raw
@@ -1504,7 +2039,10 @@ mod tests {
         let md = render_transcript_markdown(&c, &history);
         assert!(md.starts_with("# My chat"), "title heading first: {md}");
         assert!(md.contains("2 messages"));
-        assert!(md.contains("**Persona:** Be terse."), "persona noted when set");
+        assert!(
+            md.contains("**Persona:** Be terse."),
+            "persona noted when set"
+        );
         assert!(md.contains("## You · "));
         assert!(md.contains("## Familiar · "));
         // Content is preserved verbatim (it is Markdown; the download headers keep it inert).

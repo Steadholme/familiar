@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::config::{ACTION_LIST_LIMIT, CONV_LIST_LIMIT, MSG_LIST_LIMIT};
+use crate::config::{ACTION_LIST_LIMIT, CONV_LIST_LIMIT, MSG_LIST_LIMIT, PROMPT_LIST_LIMIT};
 
 /// Action status constants (kept here so the handlers and store agree).
 pub const ACTION_PROPOSED: &str = "proposed";
@@ -33,6 +33,9 @@ pub struct Conversation {
     /// Optional per-conversation system prompt (persona) prepended to the Relay message array.
     /// Empty string = today's behavior (only the global persona is sent).
     pub system_prompt: String,
+    /// Optional per-conversation reference block injected as a system message after persona.
+    /// Empty string = today's behavior.
+    pub knowledge: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -67,6 +70,25 @@ pub struct ProposedAction {
     /// `proposed` | `confirmed` | `dismissed`.
     pub status: String,
     pub created_at: i64,
+}
+
+/// A reusable prompt template owned by one SSO subject.
+#[derive(Clone, Debug)]
+pub struct PromptTemplate {
+    pub id: String,
+    pub owner_sub: String,
+    pub title: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
+/// A public read-only share token for one conversation.
+#[derive(Clone, Debug)]
+pub struct ConversationShare {
+    pub token: String,
+    pub conversation_id: String,
+    pub created_at: i64,
+    pub revoked: bool,
 }
 
 /// Storage failure surfaced to the handler layer.
@@ -106,6 +128,9 @@ pub trait Store: Send + Sync {
         id: &str,
         system_prompt: &str,
     ) -> Result<(), StoreError>;
+    /// Set a conversation's lightweight reference text. Empty clears it back to no extra context.
+    async fn set_conversation_knowledge(&self, id: &str, knowledge: &str)
+        -> Result<(), StoreError>;
     /// Delete a conversation AND all of its messages (ownership is enforced in the handler).
     /// Idempotent: deleting an unknown id is a no-op success.
     async fn delete_conversation(&self, id: &str) -> Result<(), StoreError>;
@@ -126,6 +151,28 @@ pub trait Store: Send + Sync {
     async fn get_action(&self, id: &str) -> Option<ProposedAction>;
     /// Set a proposed action's status (`confirmed` / `dismissed`).
     async fn set_action_status(&self, id: &str, status: &str) -> Result<(), StoreError>;
+
+    // --- reusable prompt templates -------------------------------------------
+    /// A user's saved prompt templates, newest-first, capped at [`PROMPT_LIST_LIMIT`].
+    async fn list_prompts(&self, owner_sub: &str) -> Vec<PromptTemplate>;
+    /// One prompt template by id (ownership is enforced in the handler).
+    async fn get_prompt(&self, id: &str) -> Option<PromptTemplate>;
+    /// Insert a new prompt template.
+    async fn create_prompt(&self, prompt: &PromptTemplate) -> Result<(), StoreError>;
+    /// Update a prompt template's title/body.
+    async fn update_prompt(&self, id: &str, title: &str, body: &str) -> Result<(), StoreError>;
+    /// Delete a prompt template.
+    async fn delete_prompt(&self, id: &str) -> Result<(), StoreError>;
+
+    // --- public conversation shares ------------------------------------------
+    /// Persist a public share token for a conversation.
+    async fn create_conversation_share(&self, share: &ConversationShare) -> Result<(), StoreError>;
+    /// One share token by public token.
+    async fn get_conversation_share(&self, token: &str) -> Option<ConversationShare>;
+    /// A conversation's share tokens, newest-first.
+    async fn list_conversation_shares(&self, conversation_id: &str) -> Vec<ConversationShare>;
+    /// Mark a public share token revoked.
+    async fn revoke_conversation_share(&self, token: &str) -> Result<(), StoreError>;
 }
 
 // --------------------------------------------------------------------------------------
@@ -137,6 +184,8 @@ pub struct InMemoryStore {
     conversations: Mutex<Vec<Conversation>>,
     messages: Mutex<Vec<Message>>,
     actions: Mutex<Vec<ProposedAction>>,
+    prompts: Mutex<Vec<PromptTemplate>>,
+    shares: Mutex<Vec<ConversationShare>>,
 }
 
 impl InMemoryStore {
@@ -150,7 +199,10 @@ impl Store for InMemoryStore {
     // The std `Mutex` is fine throughout: each critical section is fully synchronous (no `.await`
     // inside), so a guard is never held across a yield point.
     async fn list_conversations(&self, user_sub: &str) -> Vec<Conversation> {
-        let convs = self.conversations.lock().expect("conversations lock poisoned");
+        let convs = self
+            .conversations
+            .lock()
+            .expect("conversations lock poisoned");
         let mut v: Vec<Conversation> = convs
             .iter()
             .filter(|c| c.user_sub == user_sub)
@@ -177,7 +229,10 @@ impl Store for InMemoryStore {
     }
 
     async fn create_conversation(&self, conv: &Conversation) -> Result<(), StoreError> {
-        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        let mut convs = self
+            .conversations
+            .lock()
+            .expect("conversations lock poisoned");
         if convs.iter().any(|c| c.id == conv.id) {
             return Err(StoreError::Conflict(conv.id.clone()));
         }
@@ -191,7 +246,10 @@ impl Store for InMemoryStore {
         title: &str,
         updated_at: i64,
     ) -> Result<(), StoreError> {
-        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        let mut convs = self
+            .conversations
+            .lock()
+            .expect("conversations lock poisoned");
         match convs.iter_mut().find(|c| c.id == id) {
             Some(existing) => {
                 existing.title = title.to_string();
@@ -203,7 +261,10 @@ impl Store for InMemoryStore {
     }
 
     async fn set_conversation_pinned(&self, id: &str, pinned: bool) -> Result<(), StoreError> {
-        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        let mut convs = self
+            .conversations
+            .lock()
+            .expect("conversations lock poisoned");
         match convs.iter_mut().find(|c| c.id == id) {
             Some(existing) => {
                 existing.pinned = pinned;
@@ -218,10 +279,31 @@ impl Store for InMemoryStore {
         id: &str,
         system_prompt: &str,
     ) -> Result<(), StoreError> {
-        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        let mut convs = self
+            .conversations
+            .lock()
+            .expect("conversations lock poisoned");
         match convs.iter_mut().find(|c| c.id == id) {
             Some(existing) => {
                 existing.system_prompt = system_prompt.to_string();
+                Ok(())
+            }
+            None => Err(StoreError::Backend(format!("no conversation with id {id}"))),
+        }
+    }
+
+    async fn set_conversation_knowledge(
+        &self,
+        id: &str,
+        knowledge: &str,
+    ) -> Result<(), StoreError> {
+        let mut convs = self
+            .conversations
+            .lock()
+            .expect("conversations lock poisoned");
+        match convs.iter_mut().find(|c| c.id == id) {
+            Some(existing) => {
+                existing.knowledge = knowledge.to_string();
                 Ok(())
             }
             None => Err(StoreError::Backend(format!("no conversation with id {id}"))),
@@ -241,6 +323,10 @@ impl Store for InMemoryStore {
             .lock()
             .expect("actions lock poisoned")
             .retain(|a| a.conversation_id != id);
+        self.shares
+            .lock()
+            .expect("shares lock poisoned")
+            .retain(|s| s.conversation_id != id);
         Ok(())
     }
 
@@ -252,7 +338,11 @@ impl Store for InMemoryStore {
             .cloned()
             .collect();
         // Oldest-first; ties broken by id so output is stable.
-        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        v.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         v.truncate(MSG_LIST_LIMIT);
         v
     }
@@ -291,7 +381,11 @@ impl Store for InMemoryStore {
             .cloned()
             .collect();
         // Oldest-first; ties broken by id so output is stable.
-        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        v.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         v.truncate(ACTION_LIST_LIMIT);
         v
     }
@@ -313,6 +407,104 @@ impl Store for InMemoryStore {
                 Ok(())
             }
             None => Err(StoreError::Backend(format!("no action with id {id}"))),
+        }
+    }
+
+    async fn list_prompts(&self, owner_sub: &str) -> Vec<PromptTemplate> {
+        let prompts = self.prompts.lock().expect("prompts lock poisoned");
+        let mut v: Vec<PromptTemplate> = prompts
+            .iter()
+            .filter(|p| p.owner_sub == owner_sub)
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        v.truncate(PROMPT_LIST_LIMIT);
+        v
+    }
+
+    async fn get_prompt(&self, id: &str) -> Option<PromptTemplate> {
+        self.prompts
+            .lock()
+            .expect("prompts lock poisoned")
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+    }
+
+    async fn create_prompt(&self, prompt: &PromptTemplate) -> Result<(), StoreError> {
+        let mut prompts = self.prompts.lock().expect("prompts lock poisoned");
+        if prompts.iter().any(|p| p.id == prompt.id) {
+            return Err(StoreError::Conflict(prompt.id.clone()));
+        }
+        prompts.push(prompt.clone());
+        Ok(())
+    }
+
+    async fn update_prompt(&self, id: &str, title: &str, body: &str) -> Result<(), StoreError> {
+        let mut prompts = self.prompts.lock().expect("prompts lock poisoned");
+        match prompts.iter_mut().find(|p| p.id == id) {
+            Some(existing) => {
+                existing.title = title.to_string();
+                existing.body = body.to_string();
+                Ok(())
+            }
+            None => Err(StoreError::Backend(format!("no prompt with id {id}"))),
+        }
+    }
+
+    async fn delete_prompt(&self, id: &str) -> Result<(), StoreError> {
+        self.prompts
+            .lock()
+            .expect("prompts lock poisoned")
+            .retain(|p| p.id != id);
+        Ok(())
+    }
+
+    async fn create_conversation_share(&self, share: &ConversationShare) -> Result<(), StoreError> {
+        let mut shares = self.shares.lock().expect("shares lock poisoned");
+        if shares.iter().any(|s| s.token == share.token) {
+            return Err(StoreError::Conflict(share.token.clone()));
+        }
+        shares.push(share.clone());
+        Ok(())
+    }
+
+    async fn get_conversation_share(&self, token: &str) -> Option<ConversationShare> {
+        self.shares
+            .lock()
+            .expect("shares lock poisoned")
+            .iter()
+            .find(|s| s.token == token)
+            .cloned()
+    }
+
+    async fn list_conversation_shares(&self, conversation_id: &str) -> Vec<ConversationShare> {
+        let shares = self.shares.lock().expect("shares lock poisoned");
+        let mut v: Vec<ConversationShare> = shares
+            .iter()
+            .filter(|s| s.conversation_id == conversation_id)
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.token.cmp(&a.token))
+        });
+        v
+    }
+
+    async fn revoke_conversation_share(&self, token: &str) -> Result<(), StoreError> {
+        let mut shares = self.shares.lock().expect("shares lock poisoned");
+        match shares.iter_mut().find(|s| s.token == token) {
+            Some(existing) => {
+                existing.revoked = true;
+                Ok(())
+            }
+            None => Err(StoreError::Backend(format!("no share with token {token}"))),
         }
     }
 }
@@ -367,7 +559,8 @@ impl PgStore {
         .execute(&self.pool)
         .await?;
         // Additive, idempotent columns (safe to re-run on every boot, no data migration): pinned
-        // conversations sort first; system_prompt carries an optional per-conversation persona.
+        // conversations sort first; system_prompt carries an optional per-conversation persona, and
+        // knowledge carries lightweight per-thread reference text.
         // Portable BOOLEAN/TEXT only, defaulting so pre-existing rows keep today's behavior.
         sqlx::query(
             "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE",
@@ -376,6 +569,11 @@ impl PgStore {
         .await?;
         sqlx::query(
             "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS system_prompt TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS knowledge TEXT NOT NULL DEFAULT ''",
         )
         .execute(&self.pool)
         .await?;
@@ -417,6 +615,39 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS prompts (\
+                 id TEXT PRIMARY KEY, \
+                 owner_sub TEXT NOT NULL, \
+                 title TEXT NOT NULL, \
+                 body TEXT NOT NULL, \
+                 created_at BIGINT NOT NULL\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_prompts_owner_created \
+             ON prompts (owner_sub, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS conversation_shares (\
+                 token TEXT PRIMARY KEY, \
+                 conversation_id TEXT NOT NULL, \
+                 created_at BIGINT NOT NULL, \
+                 revoked BOOLEAN NOT NULL DEFAULT FALSE\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_conversation_shares_conv_created \
+             ON conversation_shares (conversation_id, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -427,6 +658,7 @@ impl PgStore {
             title: row.try_get("title")?,
             pinned: row.try_get("pinned")?,
             system_prompt: row.try_get("system_prompt")?,
+            knowledge: row.try_get("knowledge")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
@@ -456,12 +688,31 @@ impl PgStore {
         })
     }
 
+    fn prompt_from_row(row: &sqlx::postgres::PgRow) -> Result<PromptTemplate, sqlx::Error> {
+        Ok(PromptTemplate {
+            id: row.try_get("id")?,
+            owner_sub: row.try_get("owner_sub")?,
+            title: row.try_get("title")?,
+            body: row.try_get("body")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+
+    fn share_from_row(row: &sqlx::postgres::PgRow) -> Result<ConversationShare, sqlx::Error> {
+        Ok(ConversationShare {
+            token: row.try_get("token")?,
+            conversation_id: row.try_get("conversation_id")?,
+            created_at: row.try_get("created_at")?,
+            revoked: row.try_get("revoked")?,
+        })
+    }
+
     async fn list_conversations_async(
         &self,
         user_sub: &str,
     ) -> Result<Vec<Conversation>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT id, user_sub, title, pinned, system_prompt, created_at, updated_at \
+            "SELECT id, user_sub, title, pinned, system_prompt, knowledge, created_at, updated_at \
              FROM conversations \
              WHERE user_sub = $1 ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT $2",
         )
@@ -474,7 +725,7 @@ impl PgStore {
 
     async fn get_conversation_async(&self, id: &str) -> Result<Option<Conversation>, sqlx::Error> {
         let row = sqlx::query(
-            "SELECT id, user_sub, title, pinned, system_prompt, created_at, updated_at \
+            "SELECT id, user_sub, title, pinned, system_prompt, knowledge, created_at, updated_at \
              FROM conversations WHERE id = $1",
         )
         .bind(id)
@@ -489,14 +740,15 @@ impl PgStore {
     async fn create_conversation_async(&self, c: &Conversation) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO conversations \
-                 (id, user_sub, title, pinned, system_prompt, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (id, user_sub, title, pinned, system_prompt, knowledge, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(&c.id)
         .bind(&c.user_sub)
         .bind(&c.title)
         .bind(c.pinned)
         .bind(&c.system_prompt)
+        .bind(&c.knowledge)
         .bind(c.created_at)
         .bind(c.updated_at)
         .execute(&self.pool)
@@ -545,6 +797,19 @@ impl PgStore {
         Ok(())
     }
 
+    async fn set_conversation_knowledge_async(
+        &self,
+        id: &str,
+        knowledge: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE conversations SET knowledge = $1 WHERE id = $2")
+            .bind(knowledge)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn list_messages_async(
         &self,
         conversation_id: &str,
@@ -582,6 +847,10 @@ impl PgStore {
             .execute(&self.pool)
             .await?;
         sqlx::query("DELETE FROM actions WHERE conversation_id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM conversation_shares WHERE conversation_id = $1")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -657,6 +926,128 @@ impl PgStore {
             .await?;
         Ok(())
     }
+
+    async fn list_prompts_async(
+        &self,
+        owner_sub: &str,
+    ) -> Result<Vec<PromptTemplate>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, owner_sub, title, body, created_at \
+             FROM prompts WHERE owner_sub = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
+        )
+        .bind(owner_sub)
+        .bind(PROMPT_LIST_LIMIT as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::prompt_from_row).collect()
+    }
+
+    async fn get_prompt_async(&self, id: &str) -> Result<Option<PromptTemplate>, sqlx::Error> {
+        let row =
+            sqlx::query("SELECT id, owner_sub, title, body, created_at FROM prompts WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            Some(r) => Ok(Some(Self::prompt_from_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn create_prompt_async(&self, p: &PromptTemplate) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO prompts (id, owner_sub, title, body, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&p.id)
+        .bind(&p.owner_sub)
+        .bind(&p.title)
+        .bind(&p.body)
+        .bind(p.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn update_prompt_async(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE prompts SET title = $1, body = $2 WHERE id = $3")
+            .bind(title)
+            .bind(body)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_prompt_async(&self, id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM prompts WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn create_conversation_share_async(
+        &self,
+        share: &ConversationShare,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO conversation_shares (token, conversation_id, created_at, revoked) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&share.token)
+        .bind(&share.conversation_id)
+        .bind(share.created_at)
+        .bind(share.revoked)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_conversation_share_async(
+        &self,
+        token: &str,
+    ) -> Result<Option<ConversationShare>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT token, conversation_id, created_at, revoked \
+             FROM conversation_shares WHERE token = $1",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some(Self::share_from_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_conversation_shares_async(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<ConversationShare>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT token, conversation_id, created_at, revoked \
+             FROM conversation_shares \
+             WHERE conversation_id = $1 ORDER BY created_at DESC, token DESC",
+        )
+        .bind(conversation_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::share_from_row).collect()
+    }
+
+    async fn revoke_conversation_share_async(&self, token: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE conversation_shares SET revoked = TRUE WHERE token = $1")
+            .bind(token)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 /// True when a sqlx error is a UNIQUE/PK violation (Postgres SQLSTATE 23505).
@@ -715,6 +1106,16 @@ impl Store for PgStore {
         system_prompt: &str,
     ) -> Result<(), StoreError> {
         self.set_conversation_system_prompt_async(id, system_prompt)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn set_conversation_knowledge(
+        &self,
+        id: &str,
+        knowledge: &str,
+    ) -> Result<(), StoreError> {
+        self.set_conversation_knowledge_async(id, knowledge)
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
@@ -781,6 +1182,80 @@ impl Store for PgStore {
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
+
+    async fn list_prompts(&self, owner_sub: &str) -> Vec<PromptTemplate> {
+        self.list_prompts_async(owner_sub)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "pg list_prompts failed");
+                Vec::new()
+            })
+    }
+
+    async fn get_prompt(&self, id: &str) -> Option<PromptTemplate> {
+        self.get_prompt_async(id).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "pg get_prompt failed");
+            None
+        })
+    }
+
+    async fn create_prompt(&self, prompt: &PromptTemplate) -> Result<(), StoreError> {
+        self.create_prompt_async(prompt).await.map_err(|e| {
+            if is_unique_violation(&e) {
+                StoreError::Conflict(prompt.id.clone())
+            } else {
+                StoreError::Backend(e.to_string())
+            }
+        })
+    }
+
+    async fn update_prompt(&self, id: &str, title: &str, body: &str) -> Result<(), StoreError> {
+        self.update_prompt_async(id, title, body)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn delete_prompt(&self, id: &str) -> Result<(), StoreError> {
+        self.delete_prompt_async(id)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn create_conversation_share(&self, share: &ConversationShare) -> Result<(), StoreError> {
+        self.create_conversation_share_async(share)
+            .await
+            .map_err(|e| {
+                if is_unique_violation(&e) {
+                    StoreError::Conflict(share.token.clone())
+                } else {
+                    StoreError::Backend(e.to_string())
+                }
+            })
+    }
+
+    async fn get_conversation_share(&self, token: &str) -> Option<ConversationShare> {
+        self.get_conversation_share_async(token)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "pg get_conversation_share failed");
+                None
+            })
+    }
+
+    async fn list_conversation_shares(&self, conversation_id: &str) -> Vec<ConversationShare> {
+        self.list_conversation_shares_async(conversation_id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "pg list_conversation_shares failed");
+                Vec::new()
+            })
+    }
+
+    async fn revoke_conversation_share(&self, token: &str) -> Result<(), StoreError> {
+        self.revoke_conversation_share_async(token)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -794,6 +1269,7 @@ mod tests {
             title: "New chat".to_string(),
             pinned: false,
             system_prompt: String::new(),
+            knowledge: String::new(),
             created_at: updated,
             updated_at: updated,
         }
@@ -803,9 +1279,18 @@ mod tests {
     #[tokio::test]
     async fn pinned_conversations_sort_first() {
         let store = InMemoryStore::new();
-        store.create_conversation(&conv("conv_a", "u1", 100)).await.unwrap();
-        store.create_conversation(&conv("conv_b", "u1", 200)).await.unwrap();
-        store.create_conversation(&conv("conv_c", "u1", 300)).await.unwrap();
+        store
+            .create_conversation(&conv("conv_a", "u1", 100))
+            .await
+            .unwrap();
+        store
+            .create_conversation(&conv("conv_b", "u1", 200))
+            .await
+            .unwrap();
+        store
+            .create_conversation(&conv("conv_c", "u1", 300))
+            .await
+            .unwrap();
 
         // Without a pin: pure recency (newest first).
         let ids: Vec<String> = store
@@ -827,7 +1312,10 @@ mod tests {
         assert_eq!(ids, vec!["conv_a", "conv_c", "conv_b"]);
 
         // Unpin restores pure recency.
-        store.set_conversation_pinned("conv_a", false).await.unwrap();
+        store
+            .set_conversation_pinned("conv_a", false)
+            .await
+            .unwrap();
         let first = store.list_conversations("u1").await[0].id.clone();
         assert_eq!(first, "conv_c");
     }
@@ -836,8 +1324,14 @@ mod tests {
     #[tokio::test]
     async fn system_prompt_is_stored_per_conversation() {
         let store = InMemoryStore::new();
-        store.create_conversation(&conv("conv_a", "u1", 100)).await.unwrap();
-        store.create_conversation(&conv("conv_b", "u1", 100)).await.unwrap();
+        store
+            .create_conversation(&conv("conv_a", "u1", 100))
+            .await
+            .unwrap();
+        store
+            .create_conversation(&conv("conv_b", "u1", 100))
+            .await
+            .unwrap();
 
         store
             .set_conversation_system_prompt("conv_a", "Answer as a pirate.")
@@ -850,17 +1344,124 @@ mod tests {
         assert!(b.system_prompt.is_empty(), "sibling conversation untouched");
 
         // A title update must NOT clobber the persona (or the pin).
-        store
-            .set_conversation_pinned("conv_a", true)
-            .await
-            .unwrap();
+        store.set_conversation_pinned("conv_a", true).await.unwrap();
         store
             .update_conversation("conv_a", "Renamed", 999)
             .await
             .unwrap();
         let a = store.get_conversation("conv_a").await.unwrap();
         assert_eq!(a.title, "Renamed");
-        assert_eq!(a.system_prompt, "Answer as a pirate.", "persona preserved across rename");
+        assert_eq!(
+            a.system_prompt, "Answer as a pirate.",
+            "persona preserved across rename"
+        );
         assert!(a.pinned, "pin preserved across rename");
+    }
+
+    /// Knowledge is conversation-local and survives title updates like the persona field.
+    #[tokio::test]
+    async fn knowledge_is_stored_per_conversation() {
+        let store = InMemoryStore::new();
+        store
+            .create_conversation(&conv("conv_a", "u1", 100))
+            .await
+            .unwrap();
+        store
+            .create_conversation(&conv("conv_b", "u1", 100))
+            .await
+            .unwrap();
+
+        store
+            .set_conversation_knowledge("conv_a", "Cluster: holdfast-prod")
+            .await
+            .unwrap();
+
+        let a = store.get_conversation("conv_a").await.unwrap();
+        let b = store.get_conversation("conv_b").await.unwrap();
+        assert_eq!(a.knowledge, "Cluster: holdfast-prod");
+        assert!(b.knowledge.is_empty(), "sibling conversation untouched");
+
+        store
+            .update_conversation("conv_a", "Renamed", 999)
+            .await
+            .unwrap();
+        let a = store.get_conversation("conv_a").await.unwrap();
+        assert_eq!(a.knowledge, "Cluster: holdfast-prod");
+    }
+
+    /// Prompt templates are owner-scoped in list views and editable by id.
+    #[tokio::test]
+    async fn prompts_round_trip_by_owner() {
+        let store = InMemoryStore::new();
+        store
+            .create_prompt(&PromptTemplate {
+                id: "prompt_a".to_string(),
+                owner_sub: "u1".to_string(),
+                title: "Incident".to_string(),
+                body: "Summarize the incident.".to_string(),
+                created_at: 100,
+            })
+            .await
+            .unwrap();
+        store
+            .create_prompt(&PromptTemplate {
+                id: "prompt_b".to_string(),
+                owner_sub: "u2".to_string(),
+                title: "Private".to_string(),
+                body: "Do not show to u1.".to_string(),
+                created_at: 200,
+            })
+            .await
+            .unwrap();
+
+        let prompts = store.list_prompts("u1").await;
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].id, "prompt_a");
+
+        store
+            .update_prompt("prompt_a", "Updated", "Updated body")
+            .await
+            .unwrap();
+        let p = store.get_prompt("prompt_a").await.unwrap();
+        assert_eq!(p.title, "Updated");
+        assert_eq!(p.body, "Updated body");
+
+        store.delete_prompt("prompt_a").await.unwrap();
+        assert!(store.get_prompt("prompt_a").await.is_none());
+    }
+
+    /// Share tokens can be revoked and are removed with their conversation.
+    #[tokio::test]
+    async fn conversation_shares_revoke_and_delete_with_conversation() {
+        let store = InMemoryStore::new();
+        store
+            .create_conversation(&conv("conv_a", "u1", 100))
+            .await
+            .unwrap();
+        store
+            .create_conversation_share(&ConversationShare {
+                token: "share_a".to_string(),
+                conversation_id: "conv_a".to_string(),
+                created_at: 101,
+                revoked: false,
+            })
+            .await
+            .unwrap();
+
+        let shares = store.list_conversation_shares("conv_a").await;
+        assert_eq!(shares.len(), 1);
+        assert!(!shares[0].revoked);
+
+        store.revoke_conversation_share("share_a").await.unwrap();
+        assert!(
+            store
+                .get_conversation_share("share_a")
+                .await
+                .unwrap()
+                .revoked
+        );
+
+        store.delete_conversation("conv_a").await.unwrap();
+        assert!(store.get_conversation_share("share_a").await.is_none());
     }
 }

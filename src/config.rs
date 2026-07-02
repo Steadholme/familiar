@@ -36,6 +36,14 @@ pub const TITLE_MAX_WORDS: usize = 6;
 pub const ACTION_LIST_LIMIT: usize = 100;
 /// Hard cap on a per-conversation system prompt (persona) length, in chars.
 pub const SYSTEM_PROMPT_MAX_CHARS: usize = 2000;
+/// Hard cap on a per-conversation lightweight reference block, in chars.
+pub const KNOWLEDGE_MAX_CHARS: usize = 8000;
+/// Hard cap on how many prompt templates a user sees.
+pub const PROMPT_LIST_LIMIT: usize = 100;
+/// Max length of a saved prompt title.
+pub const PROMPT_TITLE_MAX_CHARS: usize = 80;
+/// Hard cap on a saved prompt body, in chars.
+pub const PROMPT_BODY_MAX_CHARS: usize = 8000;
 
 /// Preset personas the user can apply to a conversation with one click: `(id, label, prompt)`. The
 /// `id` is the stable value posted to the customize endpoint; the handler looks the prompt up here
@@ -147,15 +155,15 @@ impl Config {
         if let Some(v) = env_nonempty("FAMILIAR_RELAY_KEY") {
             config.relay_key = v;
         }
-        if let Some(v) = env_nonempty("RELAY_MODEL").or_else(|| env_nonempty("FAMILIAR_RELAY_MODEL"))
+        if let Some(v) =
+            env_nonempty("RELAY_MODEL").or_else(|| env_nonempty("FAMILIAR_RELAY_MODEL"))
         {
             config.relay_model = v;
         }
         if let Some(v) = env_nonempty("FAMILIAR_SYSTEM_PROMPT") {
             config.system_prompt = v;
         }
-        if let Some(v) =
-            env_nonempty("FAMILIAR_RATE_CAPACITY").and_then(|v| v.parse::<f64>().ok())
+        if let Some(v) = env_nonempty("FAMILIAR_RATE_CAPACITY").and_then(|v| v.parse::<f64>().ok())
         {
             if v > 0.0 {
                 config.rate_capacity = v;

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Prompts · Familiar</title>
+  <style>{{CSS}}</style>
+</head>
+<body class="page-chat">
+{{TOPBAR}}
+<main class="prompt-page">
+  <section class="prompt-page__head">
+    <div>
+      <p class="pagehead__eyebrow">Prompt library</p>
+      <h1>Reusable prompts</h1>
+    </div>
+    <a class="btn btn-ghost" href="/">Back to chat</a>
+  </section>
+  <section class="prompt-grid">
+    <form class="prompt-editor" method="post" action="/api/prompts">
+      <input type="hidden" name="csrf_token" value="{{CSRF}}">
+      <label class="prompt-editor__label" for="new-prompt-title">Title</label>
+      <input id="new-prompt-title" class="prompt-editor__input" type="text" name="title" maxlength="{{TITLE_MAX}}" required>
+      <label class="prompt-editor__label" for="new-prompt-body">Body</label>
+      <textarea id="new-prompt-body" class="prompt-editor__textarea" name="body" rows="8" maxlength="{{BODY_MAX}}" required></textarea>
+      <div class="prompt-editor__actions">
+        <span class="prompt-editor__hint">{{COUNT}} saved</span>
+        <button class="btn btn-primary" type="submit">Save prompt</button>
+      </div>
+    </form>
+    <div class="prompt-list">
+      {{PROMPTS}}
+    </div>
+  </section>
+</main>
+<footer class="site-foot">
+  <span>HOLDFAST · Familiar</span>
+  <span>Saved prompts stay scoped to your SSO subject.</span>
+</footer>
+</body>
+</html>

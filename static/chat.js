@@ -64,6 +64,8 @@
   var form = document.querySelector(".composer");
   if (!form) return; // empty state has no composer — nothing to enhance.
 
+  setupPromptInsert(form);
+
   // Feature gate: need fetch + a readable body + a text decoder. Otherwise leave the native POST.
   if (!(window.fetch && window.ReadableStream && window.TextDecoder && window.FormData)) return;
 
@@ -143,6 +145,34 @@
   // HTMLFormElement.submit() does NOT re-fire the submit event, so this never recurses.
   function nativeSubmit() {
     form.submit();
+  }
+
+  function setupPromptInsert(form) {
+    var select = form.querySelector(".prompt-picker__select");
+    var button = form.querySelector(".prompt-picker__insert");
+    var bodies = form.querySelector(".prompt-picker__bodies");
+    var textarea = form.querySelector("textarea[name=content]");
+    if (!select || !button || !bodies || !textarea) return;
+
+    button.addEventListener("click", function () {
+      var text = promptText(select.value, bodies);
+      if (!text) return;
+      var current = textarea.value || "";
+      textarea.value = current.trim()
+        ? current.replace(/\s*$/, "") + "\n\n" + text
+        : text;
+      textarea.focus();
+    });
+  }
+
+  function promptText(id, bodies) {
+    var nodes = bodies.children || [];
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute("data-prompt-id") === id) {
+        return nodes[i].textContent || "";
+      }
+    }
+    return "";
   }
 
   function appendLiveBubbles(userText) {
