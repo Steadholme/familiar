@@ -1,13 +1,66 @@
-// Familiar — progressive-enhancement SSE client for the composer.
+// Familiar — progressive-enhancement SSE client for the composer + copy/stop controls.
 //
 // Intercepts the composer submit and streams the assistant reply over `POST .../stream`
 // (text/event-stream), appending tokens live. It degrades to the native one-shot POST
 // (`.../messages`) whenever streaming is unavailable OR the request fails BEFORE the server has
 // committed anything (a guard 4xx). Once the server begins streaming it has already persisted both
-// turns, so an interrupted stream reloads the canonical thread instead of resubmitting.
+// turns, so an interrupted stream — including a user-initiated Stop — reloads the canonical thread
+// instead of resubmitting.
 (function () {
   "use strict";
 
+  // --- per-message copy (works regardless of fetch/stream support) ----------
+  // Delegated so it also covers bubbles the server re-renders after a reload. Copies the rendered
+  // message text (textContent), so nothing HTML-active is ever placed on the clipboard.
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    var btn = t && t.closest ? t.closest(".msg__copy") : null;
+    if (!btn) return;
+    var msg = btn.closest(".msg");
+    var body = msg ? msg.querySelector(".msg__body") : null;
+    if (!body) return;
+    copyText(body.textContent || "", btn);
+  });
+
+  function copyText(text, btn) {
+    var done = function () { flash(btn, "Copied"); };
+    var fail = function () { flash(btn, "Copy failed"); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () {
+        if (!legacyCopy(text)) fail(); else done();
+      });
+    } else if (legacyCopy(text)) {
+      done();
+    } else {
+      fail();
+    }
+  }
+
+  // Fallback clipboard write for browsers without the async Clipboard API.
+  function legacyCopy(text) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "absolute";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function flash(btn, label) {
+    var prev = btn.getAttribute("data-label") || "Copy";
+    btn.textContent = label;
+    window.setTimeout(function () { btn.textContent = prev; }, 1200);
+  }
+
+  // --- streaming composer enhancement --------------------------------------
   var form = document.querySelector(".composer");
   if (!form) return; // empty state has no composer — nothing to enhance.
 
@@ -20,8 +73,25 @@
   var convId = m[1];
   var streamUrl = "/api/conversations/" + convId + "/stream";
 
+  var sendBtn = form.querySelector(".composer__send") || form.querySelector("button[type=submit]");
+  var stopBtn = form.querySelector(".composer__stop");
+
   var liveBody = null; // the assistant bubble's body node we append tokens into.
   var reloaded = false;
+  var controller = null; // AbortController for the in-flight stream, so Stop can close the SSE.
+  var stopped = false; // set when the user hits Stop, so an aborted fetch does NOT resubmit.
+
+  // Stop closes the SSE connection; the server has already persisted whatever streamed so far, so we
+  // just reload the canonical thread (never resubmit).
+  if (stopBtn) {
+    stopBtn.addEventListener("click", function () {
+      stopped = true;
+      if (controller) {
+        try { controller.abort(); } catch (e) {}
+      }
+      reload();
+    });
+  }
 
   form.addEventListener("submit", function (ev) {
     var textarea = form.querySelector("textarea[name=content]");
@@ -32,18 +102,21 @@
     ev.preventDefault();
 
     var fd = new FormData(form);
-    var btn = form.querySelector("button[type=submit]");
-    if (btn) btn.disabled = true;
+    stopped = false;
+    controller = window.AbortController ? new AbortController() : null;
+    setStreaming(true);
 
     fetch(streamUrl, {
       method: "POST",
       body: fd,
       credentials: "same-origin",
-      headers: { Accept: "text/event-stream" }
+      headers: { Accept: "text/event-stream" },
+      signal: controller ? controller.signal : undefined
     })
       .then(function (resp) {
         if (!resp.ok || !resp.body) {
           // Guard failure (auth/CSRF/owner/rate/validation): nothing committed — native fallback.
+          setStreaming(false);
           nativeSubmit();
           return;
         }
@@ -51,9 +124,21 @@
         return readStream(resp.body);
       })
       .catch(function () {
+        // A user Stop aborts the fetch: the server kept what streamed — reload, do NOT resubmit.
+        if (stopped) {
+          reload();
+          return;
+        }
+        setStreaming(false);
         nativeSubmit();
       });
   });
+
+  // Toggle the composer between idle (Send) and streaming (Stop) affordances.
+  function setStreaming(on) {
+    if (sendBtn) sendBtn.disabled = on;
+    if (stopBtn) stopBtn.hidden = !on;
+  }
 
   // HTMLFormElement.submit() does NOT re-fire the submit event, so this never recurses.
   function nativeSubmit() {
@@ -115,7 +200,7 @@
     }
 
     return pump().catch(function () {
-      // Mid-stream break: the server already persisted both turns — reload, do NOT resubmit.
+      // Mid-stream break (incl. a user Stop): the server already persisted — reload, do NOT resubmit.
       reload();
     });
   }

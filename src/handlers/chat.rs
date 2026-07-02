@@ -21,7 +21,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::actions::{self, SiblingLinks};
 use crate::audit::AuditEvent;
 use crate::auth;
-use crate::config::TITLE_MAX_CHARS;
+use crate::config::{
+    persona_preset, PERSONA_PRESETS, SYSTEM_PROMPT_MAX_CHARS, TITLE_MAX_CHARS, TITLE_MAX_WORDS,
+};
 use crate::error::AppError;
 use crate::handlers::{appbar, esc, fmt_time, APP_CSS, SHIELD_SVG};
 use crate::relay::{self, ChatMessage};
@@ -76,6 +78,19 @@ pub struct CsrfForm {
 pub struct RenameForm {
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+/// Customize form body: an optional free-text persona `system_prompt`, or a `preset` id to apply a
+/// preset persona (the preset's text is resolved server-side), plus the CSRF token. An empty
+/// `system_prompt` with no `preset` clears the persona back to the default behavior.
+#[derive(Debug, Deserialize)]
+pub struct CustomizeForm {
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub preset: String,
     #[serde(default)]
     pub csrf_token: String,
 }
@@ -145,6 +160,8 @@ pub async fn create_conversation(
         id: new_id("conv"),
         user_sub: sub.clone(),
         title: "New chat".to_string(),
+        pinned: false,
+        system_prompt: String::new(),
         created_at: now,
         updated_at: now,
     };
@@ -563,10 +580,11 @@ fn sse_body_response(
     resp
 }
 
-/// Auto-title a still-default conversation from its first user turn; otherwise keep the title.
+/// Auto-title a still-default conversation from its first user turn (first ~6 words); otherwise keep
+/// the title.
 fn fresh_title(conv: &Conversation, first_content: &str) -> String {
     if conv.title == "New chat" {
-        markdown::derive_title(first_content, TITLE_MAX_CHARS)
+        markdown::derive_auto_title(first_content, TITLE_MAX_WORDS, TITLE_MAX_CHARS)
     } else {
         conv.title.clone()
     }
@@ -746,6 +764,84 @@ pub async fn rename_conversation(
 }
 
 // ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/pin — pin/unpin a conversation
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/pin` — toggle a conversation's pinned flag (owner-scoped, CSRF-
+/// guarded). Pinned conversations float to the top of the sidebar. `updated_at` is preserved so the
+/// recency order within each group is unchanged.
+pub async fn pin_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let pinned = !conv.pinned;
+    state.store.set_conversation_pinned(&conv.id, pinned).await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.pin",
+        &sub,
+        &conv.id,
+        if pinned { "pinned" } else { "unpinned" },
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/customize — set the per-conversation persona
+// ---------------------------------------------------------------------------
+
+/// `POST /api/conversations/{id}/customize` — set (or clear) a conversation's system prompt / persona
+/// (owner-scoped, CSRF-guarded). A `preset` id applies a preset persona (resolved server-side);
+/// otherwise the free-text `system_prompt` is used, trimmed and length-capped. An empty value clears
+/// the persona back to the default (global-persona-only) behavior. `updated_at` is preserved.
+pub async fn customize_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CustomizeForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    // A known preset id wins over the free-text field; an unknown preset id is rejected (the client
+    // only ever posts ids we render).
+    let persona = if !form.preset.is_empty() {
+        persona_preset(&form.preset)
+            .ok_or_else(|| AppError::InvalidRequest("unknown persona preset".to_string()))?
+            .to_string()
+    } else {
+        // Cap length (chars) so a persona can't bloat every Relay request unboundedly.
+        form.system_prompt
+            .trim()
+            .chars()
+            .take(SYSTEM_PROMPT_MAX_CHARS)
+            .collect::<String>()
+    };
+
+    state
+        .store
+        .set_conversation_system_prompt(&conv.id, &persona)
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.customize",
+        &sub,
+        &conv.id,
+        &format!("persona_chars={}", persona.chars().count()),
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+// ---------------------------------------------------------------------------
 // POST /api/conversations/{id}/delete — delete a conversation
 // ---------------------------------------------------------------------------
 
@@ -856,6 +952,8 @@ pub async fn conversation_json(
         "title": conv.title,
         "created_at": conv.created_at,
         "updated_at": conv.updated_at,
+        "pinned": conv.pinned,
+        "system_prompt": conv.system_prompt,
         "messages": messages.iter().map(|m| json!({
             "id": m.id,
             "role": m.role,
@@ -867,18 +965,111 @@ pub async fn conversation_json(
 }
 
 // ---------------------------------------------------------------------------
+// GET /api/conversations/{id}/export — Markdown transcript download
+// ---------------------------------------------------------------------------
+
+/// `GET /api/conversations/{id}/export` — the conversation's transcript as a Markdown file download
+/// (own only; a non-owner/unknown id gets a 404 — no existence leak). Served as an INERT attachment:
+/// `text/markdown` + `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`, so a
+/// browser downloads the file and NEVER renders/executes any HTML a message might contain.
+pub async fn export_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+    let messages = state.store.list_messages(&conv.id).await;
+
+    let body = render_transcript_markdown(&conv, &messages);
+    let filename = export_filename(&conv.id);
+
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    // Defense in depth: never let a sniffing browser treat the download as HTML.
+    h.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+/// Build the plain-text Markdown transcript of a conversation: a title heading, an export subheading,
+/// then one `##`-headed section per message (You / Familiar / System) with its stamped body. Message
+/// content is emitted verbatim (it IS Markdown); the response headers keep it inert (see
+/// [`export_conversation`]). Pure so it is unit-testable.
+fn render_transcript_markdown(conv: &Conversation, messages: &[Message]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {}\n\n", conv.title));
+    out.push_str(&format!(
+        "_Exported from Familiar · {} message{}_\n",
+        messages.len(),
+        if messages.len() == 1 { "" } else { "s" },
+    ));
+    if !conv.system_prompt.trim().is_empty() {
+        out.push_str(&format!("\n> **Persona:** {}\n", conv.system_prompt.trim()));
+    }
+    for m in messages {
+        let who = match m.role.as_str() {
+            "assistant" => "Familiar",
+            "system" => "System",
+            _ => "You",
+        };
+        out.push_str(&format!("\n## {} · {}\n\n{}\n", who, fmt_time(m.created_at), m.content));
+    }
+    out
+}
+
+/// A safe download filename derived from the conversation id (alphanumerics/`-`/`_` kept). Never
+/// interpolates user text, so the `Content-Disposition` header can't be broken by a title.
+fn export_filename(conv_id: &str) -> String {
+    let slug: String = conv_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("familiar-{slug}.md")
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build the Relay chat-completions message array: the persona system prompt followed by the
-/// conversation's current history (oldest-first, incl. the just-stored user turn). Shared by the
-/// one-shot [`generate_reply`] and the native [`stream_message`] producer so both send Relay the
-/// identical context.
+/// Build the Relay chat-completions message array: the global persona system prompt, then the
+/// conversation's OPTIONAL per-conversation persona (when set), then its current history (oldest-
+/// first, incl. the just-stored user turn). Shared by the one-shot [`generate_reply`] and the
+/// native [`stream_message`] producer so both send Relay the identical context.
 async fn build_messages(state: &AppState, conv_id: &str) -> Vec<ChatMessage> {
     let history = state.store.list_messages(conv_id).await;
-    let mut messages = Vec::with_capacity(history.len() + 1);
-    messages.push(ChatMessage::new("system", state.config.system_prompt.clone()));
-    for m in &history {
+    let persona = state
+        .store
+        .get_conversation(conv_id)
+        .await
+        .map(|c| c.system_prompt)
+        .unwrap_or_default();
+    assemble_messages(&state.config.system_prompt, &persona, &history)
+}
+
+/// Assemble the Relay message array from the base system prompt, an optional per-conversation
+/// persona, and the history. Pure (no I/O) so the prepend rule is unit-testable: an empty persona
+/// reproduces today's behavior EXACTLY (only the base system message), a non-empty persona is added
+/// as a second `system` message right after the base one.
+fn assemble_messages(base_system: &str, persona: &str, history: &[Message]) -> Vec<ChatMessage> {
+    let persona = persona.trim();
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(ChatMessage::new("system", base_system.to_string()));
+    if !persona.is_empty() {
+        messages.push(ChatMessage::new("system", persona.to_string()));
+    }
+    for m in history {
         messages.push(ChatMessage::new(m.role.clone(), m.content.clone()));
     }
     messages
@@ -948,7 +1139,11 @@ async fn owned_action(
     Ok((conv, action))
 }
 
-/// Render the conversation sidebar list. Each row links to `/?c={id}`; the active one is marked.
+/// A small "pin" glyph (Lucide-style) marking a pinned conversation in the sidebar.
+const PIN_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>"##;
+
+/// Render the conversation sidebar list. Each row links to `/?c={id}`; the active one is marked and
+/// pinned ones carry a pin glyph (they already sort first, from the store).
 fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
     if convs.is_empty() {
         return r#"<p class="conv-list__empty">No conversations yet.</p>"#.to_string();
@@ -956,13 +1151,19 @@ fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
     let mut out = String::new();
     for c in convs {
         let is_active = active_id == Some(c.id.as_str());
+        let pin = if c.pinned {
+            format!(r#"<span class="conv-item__pin" title="Pinned" aria-label="Pinned">{PIN_SVG}</span>"#)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
             r#"<a class="conv-item{active}" href="/?c={id}">
-  <span class="conv-item__title">{title}</span>
+  <span class="conv-item__title">{pin}{title}</span>
   <span class="conv-item__time">{time}</span>
 </a>"#,
             active = if is_active { " conv-item--active" } else { "" },
             id = esc(&c.id),
+            pin = pin,
             title = esc(&c.title),
             time = esc(&fmt_time(c.updated_at)),
         ));
@@ -1009,6 +1210,9 @@ fn render_thread(
         String::new()
     };
 
+    let pin_label = if conv.pinned { "Unpin" } else { "Pin" };
+    let customize = render_customize(conv, csrf);
+
     format!(
         r#"<div class="thread">
   <div class="thread__head">
@@ -1022,12 +1226,18 @@ fn render_thread(
         <input class="rename__input" type="text" name="title" value="{title}" maxlength="{title_max}" required aria-label="Conversation title">
         <button class="btn btn-ghost btn-sm" type="submit">Rename</button>
       </form>
+      <form class="pin" method="post" action="/api/conversations/{id}/pin">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button class="btn btn-ghost btn-sm" type="submit">{pin_label}</button>
+      </form>
+      <a class="btn btn-ghost btn-sm" href="/api/conversations/{id}/export">Export</a>
       <form class="delete" method="post" action="/api/conversations/{id}/delete">
         <input type="hidden" name="csrf_token" value="{csrf}">
         <button class="btn btn-ghost btn-sm btn-danger" type="submit">Delete</button>
       </form>
     </div>
   </div>
+  {customize}
   <div class="messages">
 {bubbles}
   </div>
@@ -1038,19 +1248,76 @@ fn render_thread(
     <textarea class="composer__input" name="content" rows="3" maxlength="8000" required placeholder="Ask Familiar about the estate&hellip;"></textarea>
     <div class="composer__actions">
       <span class="composer__hint">Familiar answers over the sovereign model gateway.</span>
-      <button class="btn btn-primary" type="submit">Send</button>
+      <div class="composer__buttons">
+        <button class="btn btn-ghost composer__stop" type="button" hidden>Stop</button>
+        <button class="btn btn-primary composer__send" type="submit">Send</button>
+      </div>
     </div>
   </form>
 </div>"#,
         title = esc(&conv.title),
         count = messages.len(),
         plural = if messages.len() == 1 { "" } else { "s" },
+        customize = customize,
+        pin_label = pin_label,
         bubbles = bubbles,
         cards = cards,
         regen = regen,
         id = esc(&conv.id),
         csrf = esc(csrf),
         title_max = TITLE_MAX_CHARS,
+    )
+}
+
+/// Render the collapsible "Customize" persona panel: one-click preset personas + a free-text system
+/// prompt field. Opens by default when a persona is already set so it stays discoverable. Every
+/// interpolated string is escaped; the presets post a stable `preset` id (resolved server-side).
+fn render_customize(conv: &Conversation, csrf: &str) -> String {
+    let mut presets = String::new();
+    for (pid, label, _prompt) in PERSONA_PRESETS {
+        presets.push_str(&format!(
+            r#"<form class="customize__preset" method="post" action="/api/conversations/{id}/customize">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <input type="hidden" name="preset" value="{pid}">
+        <button class="btn btn-ghost btn-sm" type="submit">{label}</button>
+      </form>"#,
+            id = esc(&conv.id),
+            csrf = esc(csrf),
+            pid = esc(pid),
+            label = esc(label),
+        ));
+    }
+
+    let has_persona = !conv.system_prompt.trim().is_empty();
+    format!(
+        r#"<details class="customize"{open}>
+    <summary class="customize__summary">Customize persona{badge}</summary>
+    <div class="customize__body">
+      <div class="customize__presets">
+        <span class="customize__label">Presets</span>
+        {presets}
+      </div>
+      <form class="customize__form" method="post" action="/api/conversations/{id}/customize">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <textarea class="customize__input" name="system_prompt" rows="3" maxlength="{max}" placeholder="Optional system prompt for this conversation (e.g. tone, role, constraints)&hellip;" aria-label="Conversation system prompt">{persona}</textarea>
+        <div class="customize__actions">
+          <span class="customize__hint">Prepended to every reply in this chat. Leave empty for the default assistant.</span>
+          <button class="btn btn-ghost btn-sm" type="submit">Save persona</button>
+        </div>
+      </form>
+    </div>
+  </details>"#,
+        open = if has_persona { " open" } else { "" },
+        badge = if has_persona {
+            r#" <span class="pill pill-accent">Active</span>"#
+        } else {
+            ""
+        },
+        presets = presets,
+        id = esc(&conv.id),
+        csrf = esc(csrf),
+        max = SYSTEM_PROMPT_MAX_CHARS,
+        persona = esc(&conv.system_prompt),
     )
 }
 
@@ -1121,7 +1388,7 @@ fn render_bubble(m: &Message) -> String {
     };
     format!(
         r#"<div class="msg msg--{cls}">
-  <div class="msg__meta"><span class="msg__role">{label}</span><span class="msg__time">{time}</span></div>
+  <div class="msg__meta"><span class="msg__role">{label}</span><span class="msg__time">{time}</span><button class="msg__copy" type="button" aria-label="Copy message">Copy</button></div>
   <div class="msg__body markdown">{body}</div>
 </div>"#,
         cls = role_class,
@@ -1169,4 +1436,88 @@ fn html_with_cookie(body: String, set_cookie: Option<String>) -> Response {
         }
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, content: &str, at: i64) -> Message {
+        Message {
+            id: format!("msg_{role}_{at}"),
+            conversation_id: "conv_1".to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            created_at: at,
+        }
+    }
+
+    fn conv(title: &str, persona: &str) -> Conversation {
+        Conversation {
+            id: "conv_1".to_string(),
+            user_sub: "u1".to_string(),
+            title: title.to_string(),
+            pinned: false,
+            system_prompt: persona.to_string(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        }
+    }
+
+    /// An empty persona reproduces today's behavior EXACTLY: one leading `system` message (the base
+    /// prompt), then the history verbatim.
+    #[test]
+    fn assemble_messages_without_persona_matches_legacy() {
+        let history = [msg("user", "hi", 1), msg("assistant", "hello", 2)];
+        let out = assemble_messages("BASE", "   ", &history);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].role, "system");
+        assert_eq!(out[0].content, "BASE");
+        assert_eq!(out[1].role, "user");
+        assert_eq!(out[2].role, "assistant");
+    }
+
+    /// A non-empty persona is prepended as a SECOND `system` message right after the base one, ahead
+    /// of the history.
+    #[test]
+    fn assemble_messages_prepends_persona() {
+        let history = [msg("user", "hi", 1)];
+        let out = assemble_messages("BASE", "Answer as a pirate.", &history);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].role, "system");
+        assert_eq!(out[0].content, "BASE");
+        assert_eq!(out[1].role, "system");
+        assert_eq!(out[1].content, "Answer as a pirate.");
+        assert_eq!(out[2].role, "user");
+        assert_eq!(out[2].content, "hi");
+    }
+
+    /// The transcript is Markdown: a title heading, a per-message section for each role, and the raw
+    /// content kept verbatim (the response headers keep it inert — see `export_conversation`).
+    #[test]
+    fn transcript_markdown_labels_roles_and_keeps_content() {
+        let c = conv("My chat", "Be terse.");
+        let history = [
+            msg("user", "Tell me <b>everything</b>", 1_700_000_100),
+            msg("assistant", "Here is **markdown**", 1_700_000_200),
+        ];
+        let md = render_transcript_markdown(&c, &history);
+        assert!(md.starts_with("# My chat"), "title heading first: {md}");
+        assert!(md.contains("2 messages"));
+        assert!(md.contains("**Persona:** Be terse."), "persona noted when set");
+        assert!(md.contains("## You · "));
+        assert!(md.contains("## Familiar · "));
+        // Content is preserved verbatim (it is Markdown; the download headers keep it inert).
+        assert!(md.contains("Tell me <b>everything</b>"));
+        assert!(md.contains("Here is **markdown**"));
+    }
+
+    /// The export filename never carries characters that could break the Content-Disposition header.
+    #[test]
+    fn export_filename_is_safe() {
+        assert_eq!(export_filename("conv_abc-123"), "familiar-conv_abc-123.md");
+        let f = export_filename("conv\"/;\n x");
+        assert!(f.starts_with("familiar-conv"));
+        assert!(!f.contains('"') && !f.contains('/') && !f.contains(';') && !f.contains('\n'));
+    }
 }

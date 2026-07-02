@@ -28,6 +28,11 @@ pub struct Conversation {
     pub id: String,
     pub user_sub: String,
     pub title: String,
+    /// Pinned conversations float to the top of the sidebar (before the recency sort).
+    pub pinned: bool,
+    /// Optional per-conversation system prompt (persona) prepended to the Relay message array.
+    /// Empty string = today's behavior (only the global persona is sent).
+    pub system_prompt: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -84,12 +89,22 @@ pub trait Store: Send + Sync {
     async fn get_conversation(&self, id: &str) -> Option<Conversation>;
     /// Insert a new conversation.
     async fn create_conversation(&self, conv: &Conversation) -> Result<(), StoreError>;
-    /// Update a conversation's title + `updated_at` (called after each turn).
+    /// Update a conversation's title + `updated_at` (called after each turn). Leaves `pinned` and
+    /// `system_prompt` untouched.
     async fn update_conversation(
         &self,
         id: &str,
         title: &str,
         updated_at: i64,
+    ) -> Result<(), StoreError>;
+    /// Set a conversation's `pinned` flag (pinned conversations sort first in the sidebar).
+    async fn set_conversation_pinned(&self, id: &str, pinned: bool) -> Result<(), StoreError>;
+    /// Set a conversation's per-conversation system prompt (persona). Empty clears it back to the
+    /// default (global-persona-only) behavior.
+    async fn set_conversation_system_prompt(
+        &self,
+        id: &str,
+        system_prompt: &str,
     ) -> Result<(), StoreError>;
     /// Delete a conversation AND all of its messages (ownership is enforced in the handler).
     /// Idempotent: deleting an unknown id is a no-op success.
@@ -141,10 +156,11 @@ impl Store for InMemoryStore {
             .filter(|c| c.user_sub == user_sub)
             .cloned()
             .collect();
-        // Most-recently-updated first; ties broken by id so output is stable.
+        // Pinned first, then most-recently-updated; ties broken by id so output is stable.
         v.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| b.id.cmp(&a.id))
         });
         v.truncate(CONV_LIST_LIMIT);
@@ -180,6 +196,32 @@ impl Store for InMemoryStore {
             Some(existing) => {
                 existing.title = title.to_string();
                 existing.updated_at = updated_at;
+                Ok(())
+            }
+            None => Err(StoreError::Backend(format!("no conversation with id {id}"))),
+        }
+    }
+
+    async fn set_conversation_pinned(&self, id: &str, pinned: bool) -> Result<(), StoreError> {
+        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        match convs.iter_mut().find(|c| c.id == id) {
+            Some(existing) => {
+                existing.pinned = pinned;
+                Ok(())
+            }
+            None => Err(StoreError::Backend(format!("no conversation with id {id}"))),
+        }
+    }
+
+    async fn set_conversation_system_prompt(
+        &self,
+        id: &str,
+        system_prompt: &str,
+    ) -> Result<(), StoreError> {
+        let mut convs = self.conversations.lock().expect("conversations lock poisoned");
+        match convs.iter_mut().find(|c| c.id == id) {
+            Some(existing) => {
+                existing.system_prompt = system_prompt.to_string();
                 Ok(())
             }
             None => Err(StoreError::Backend(format!("no conversation with id {id}"))),
@@ -324,6 +366,19 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        // Additive, idempotent columns (safe to re-run on every boot, no data migration): pinned
+        // conversations sort first; system_prompt carries an optional per-conversation persona.
+        // Portable BOOLEAN/TEXT only, defaulting so pre-existing rows keep today's behavior.
+        sqlx::query(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS system_prompt TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS messages (\
                  id TEXT PRIMARY KEY, \
@@ -370,6 +425,8 @@ impl PgStore {
             id: row.try_get("id")?,
             user_sub: row.try_get("user_sub")?,
             title: row.try_get("title")?,
+            pinned: row.try_get("pinned")?,
+            system_prompt: row.try_get("system_prompt")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
@@ -404,8 +461,9 @@ impl PgStore {
         user_sub: &str,
     ) -> Result<Vec<Conversation>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT id, user_sub, title, created_at, updated_at FROM conversations \
-             WHERE user_sub = $1 ORDER BY updated_at DESC, id DESC LIMIT $2",
+            "SELECT id, user_sub, title, pinned, system_prompt, created_at, updated_at \
+             FROM conversations \
+             WHERE user_sub = $1 ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT $2",
         )
         .bind(user_sub)
         .bind(CONV_LIST_LIMIT as i64)
@@ -416,7 +474,8 @@ impl PgStore {
 
     async fn get_conversation_async(&self, id: &str) -> Result<Option<Conversation>, sqlx::Error> {
         let row = sqlx::query(
-            "SELECT id, user_sub, title, created_at, updated_at FROM conversations WHERE id = $1",
+            "SELECT id, user_sub, title, pinned, system_prompt, created_at, updated_at \
+             FROM conversations WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -429,12 +488,15 @@ impl PgStore {
 
     async fn create_conversation_async(&self, c: &Conversation) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO conversations (id, user_sub, title, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO conversations \
+                 (id, user_sub, title, pinned, system_prompt, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(&c.id)
         .bind(&c.user_sub)
         .bind(&c.title)
+        .bind(c.pinned)
+        .bind(&c.system_prompt)
         .bind(c.created_at)
         .bind(c.updated_at)
         .execute(&self.pool)
@@ -451,6 +513,32 @@ impl PgStore {
         sqlx::query("UPDATE conversations SET title = $1, updated_at = $2 WHERE id = $3")
             .bind(title)
             .bind(updated_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_conversation_pinned_async(
+        &self,
+        id: &str,
+        pinned: bool,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE conversations SET pinned = $1 WHERE id = $2")
+            .bind(pinned)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_conversation_system_prompt_async(
+        &self,
+        id: &str,
+        system_prompt: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE conversations SET system_prompt = $1 WHERE id = $2")
+            .bind(system_prompt)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -615,6 +703,22 @@ impl Store for PgStore {
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
+    async fn set_conversation_pinned(&self, id: &str, pinned: bool) -> Result<(), StoreError> {
+        self.set_conversation_pinned_async(id, pinned)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn set_conversation_system_prompt(
+        &self,
+        id: &str,
+        system_prompt: &str,
+    ) -> Result<(), StoreError> {
+        self.set_conversation_system_prompt_async(id, system_prompt)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
     async fn list_messages(&self, conversation_id: &str) -> Vec<Message> {
         self.list_messages_async(conversation_id)
             .await
@@ -676,5 +780,87 @@ impl Store for PgStore {
         self.set_action_status_async(id, status)
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conv(id: &str, user: &str, updated: i64) -> Conversation {
+        Conversation {
+            id: id.to_string(),
+            user_sub: user.to_string(),
+            title: "New chat".to_string(),
+            pinned: false,
+            system_prompt: String::new(),
+            created_at: updated,
+            updated_at: updated,
+        }
+    }
+
+    /// A pinned conversation floats to the top of the list even when it is older than the rest.
+    #[tokio::test]
+    async fn pinned_conversations_sort_first() {
+        let store = InMemoryStore::new();
+        store.create_conversation(&conv("conv_a", "u1", 100)).await.unwrap();
+        store.create_conversation(&conv("conv_b", "u1", 200)).await.unwrap();
+        store.create_conversation(&conv("conv_c", "u1", 300)).await.unwrap();
+
+        // Without a pin: pure recency (newest first).
+        let ids: Vec<String> = store
+            .list_conversations("u1")
+            .await
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec!["conv_c", "conv_b", "conv_a"]);
+
+        // Pin the OLDEST — it must now lead, the rest keeping their recency order.
+        store.set_conversation_pinned("conv_a", true).await.unwrap();
+        let ids: Vec<String> = store
+            .list_conversations("u1")
+            .await
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec!["conv_a", "conv_c", "conv_b"]);
+
+        // Unpin restores pure recency.
+        store.set_conversation_pinned("conv_a", false).await.unwrap();
+        let first = store.list_conversations("u1").await[0].id.clone();
+        assert_eq!(first, "conv_c");
+    }
+
+    /// The per-conversation persona round-trips through the store; other conversations are untouched.
+    #[tokio::test]
+    async fn system_prompt_is_stored_per_conversation() {
+        let store = InMemoryStore::new();
+        store.create_conversation(&conv("conv_a", "u1", 100)).await.unwrap();
+        store.create_conversation(&conv("conv_b", "u1", 100)).await.unwrap();
+
+        store
+            .set_conversation_system_prompt("conv_a", "Answer as a pirate.")
+            .await
+            .unwrap();
+
+        let a = store.get_conversation("conv_a").await.unwrap();
+        let b = store.get_conversation("conv_b").await.unwrap();
+        assert_eq!(a.system_prompt, "Answer as a pirate.");
+        assert!(b.system_prompt.is_empty(), "sibling conversation untouched");
+
+        // A title update must NOT clobber the persona (or the pin).
+        store
+            .set_conversation_pinned("conv_a", true)
+            .await
+            .unwrap();
+        store
+            .update_conversation("conv_a", "Renamed", 999)
+            .await
+            .unwrap();
+        let a = store.get_conversation("conv_a").await.unwrap();
+        assert_eq!(a.title, "Renamed");
+        assert_eq!(a.system_prompt, "Answer as a pirate.", "persona preserved across rename");
+        assert!(a.pinned, "pin preserved across rename");
     }
 }

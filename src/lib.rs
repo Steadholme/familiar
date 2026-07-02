@@ -17,6 +17,9 @@
 //! - `POST /api/conversations/{id}/stream`      send a message (CSRF): store + call Relay, stream the reply (SSE)
 //! - `POST /api/conversations/{id}/regenerate`  drop the last assistant turn + re-ask Relay (CSRF)
 //! - `POST /api/conversations/{id}/rename`       rename a conversation (CSRF)
+//! - `POST /api/conversations/{id}/pin`          pin/unpin a conversation (CSRF, owner)
+//! - `POST /api/conversations/{id}/customize`    set the per-conversation persona (CSRF, owner)
+//! - `GET  /api/conversations/{id}/export`       Markdown transcript download (owner)
 //! - `POST /api/conversations/{id}/delete`       delete a conversation + its messages (CSRF, owner)
 //! - `GET  /api/conversations/{id}`             JSON history of one conversation
 //! - `POST /api/conversations/{id}/actions/{aid}/confirm`  record + open a proposed action's deep link (CSRF)
@@ -86,6 +89,18 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/rename",
             post(handlers::chat::rename_conversation),
+        )
+        .route(
+            "/api/conversations/{id}/pin",
+            post(handlers::chat::pin_conversation),
+        )
+        .route(
+            "/api/conversations/{id}/customize",
+            post(handlers::chat::customize_conversation),
+        )
+        .route(
+            "/api/conversations/{id}/export",
+            get(handlers::chat::export_conversation),
         )
         .route(
             "/api/conversations/{id}/delete",

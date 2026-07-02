@@ -30,8 +30,48 @@ pub const CONV_LIST_LIMIT: usize = 100;
 pub const MSG_LIST_LIMIT: usize = 500;
 /// Max length of an auto-derived conversation title (from the first user message).
 pub const TITLE_MAX_CHARS: usize = 60;
+/// Number of leading words the auto-title keeps from the first user message.
+pub const TITLE_MAX_WORDS: usize = 6;
 /// Hard cap on how many proposed actions a single thread loads.
 pub const ACTION_LIST_LIMIT: usize = 100;
+/// Hard cap on a per-conversation system prompt (persona) length, in chars.
+pub const SYSTEM_PROMPT_MAX_CHARS: usize = 2000;
+
+/// Preset personas the user can apply to a conversation with one click: `(id, label, prompt)`. The
+/// `id` is the stable value posted to the customize endpoint; the handler looks the prompt up here
+/// so the client never supplies preset text directly. A free-text "Customize" field still allows an
+/// arbitrary persona.
+pub const PERSONA_PRESETS: &[(&str, &str, &str)] = &[
+    (
+        "concise",
+        "Concise",
+        "Answer as briefly as possible. Lead with the direct answer in one or two sentences, use \
+         short bullet points only when they genuinely help, and omit preamble, caveats, and \
+         restating the question.",
+    ),
+    (
+        "code_reviewer",
+        "Code reviewer",
+        "Act as a meticulous senior code reviewer. Point out correctness bugs, security issues, \
+         edge cases, and unclear naming first; suggest concrete improvements with short code \
+         snippets; and call out anything you are unsure about rather than guessing.",
+    ),
+    (
+        "eli5",
+        "Explain like I'm 5",
+        "Explain everything in plain, simple language a curious beginner can follow. Avoid jargon, \
+         use short sentences and everyday analogies, and define any unavoidable technical term the \
+         first time it appears.",
+    ),
+];
+
+/// Look up a preset persona's prompt text by its stable `id`.
+pub fn persona_preset(id: &str) -> Option<&'static str> {
+    PERSONA_PRESETS
+        .iter()
+        .find(|(pid, _, _)| *pid == id)
+        .map(|(_, _, prompt)| *prompt)
+}
 
 /// Default per-user rate-limit bucket capacity (burst) and refill rate (asks/second). A LIGHT cap
 /// — a conversational surface, not a batch API.

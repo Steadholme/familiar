@@ -93,6 +93,7 @@ fn is_safe_url(url: &str) -> bool {
 
 /// Derive a short, single-line plain-text title from the first user message. Collapses whitespace
 /// and caps at `max` chars (appending `…` when truncated). Falls back to `"New chat"` when empty.
+/// Used by the rename path, where the WHOLE typed title (up to the char cap) is kept.
 pub fn derive_title(src: &str, max: usize) -> String {
     let collapsed = src.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -103,6 +104,34 @@ pub fn derive_title(src: &str, max: usize) -> String {
         format!("{}…", head.trim_end())
     } else {
         collapsed
+    }
+}
+
+/// Auto-title a new conversation from its first user message: the first `max_words` whitespace-
+/// collapsed words, further capped at `max_chars` for safety, with a trailing `…` whenever anything
+/// was dropped. Falls back to `"New chat"` when the message is empty/whitespace. This is the
+/// ChatGPT/Claude-style "name the chat from what you first asked" behavior.
+pub fn derive_auto_title(src: &str, max_words: usize, max_chars: usize) -> String {
+    let words: Vec<&str> = src.split_whitespace().collect();
+    if words.is_empty() {
+        return "New chat".to_string();
+    }
+    let dropped_words = words.len() > max_words;
+    let mut title = words[..words.len().min(max_words)].join(" ");
+    let mut truncated = dropped_words;
+    if title.chars().count() > max_chars {
+        title = title
+            .chars()
+            .take(max_chars)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        truncated = true;
+    }
+    if truncated {
+        format!("{title}…")
+    } else {
+        title
     }
 }
 
@@ -145,6 +174,23 @@ mod tests {
         assert_eq!(derive_title("", 60), "New chat");
         let long = "a".repeat(100);
         let t = derive_title(&long, 20);
+        assert!(t.ends_with('…'));
+        assert!(t.chars().count() <= 21);
+    }
+
+    #[test]
+    fn derive_auto_title_keeps_first_words() {
+        // Fewer than the word cap: kept verbatim, no ellipsis.
+        assert_eq!(derive_auto_title("  How do I   restart  ", 6, 60), "How do I restart");
+        // More than the word cap: first N words + ellipsis.
+        assert_eq!(
+            derive_auto_title("please explain the estate topology to me in detail", 6, 60),
+            "please explain the estate topology to…"
+        );
+        // Empty/whitespace falls back to the default title.
+        assert_eq!(derive_auto_title("   ", 6, 60), "New chat");
+        // The char cap still applies even under the word cap (one very long word).
+        let t = derive_auto_title(&"x".repeat(200), 6, 20);
         assert!(t.ends_with('…'));
         assert!(t.chars().count() <= 21);
     }

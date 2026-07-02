@@ -403,6 +403,34 @@ pre, .code { font-family:var(--mono); font-size:12.5px; background:var(--surface
 .composer__input:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 4px var(--ring); }
 .composer__actions { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .composer__hint { font-size:11.5px; color:var(--ink-3); }
+.composer__buttons { display:flex; align-items:center; gap:8px; }
+
+/* pinned marker in the sidebar */
+.conv-item__pin { display:inline-flex; vertical-align:-2px; margin-right:5px; color:var(--accent-ink); }
+.conv-item__pin svg { width:12px; height:12px; }
+
+/* per-message copy button (reveals on hover/focus) */
+.msg__copy { margin-left:auto; padding:0; border:0; background:none; cursor:pointer;
+  font-family:inherit; font-size:11px; font-weight:600; letter-spacing:.02em; color:var(--ink-3);
+  opacity:0; transition:opacity var(--dur) var(--ease), color var(--dur) var(--ease); }
+.msg:hover .msg__copy, .msg__copy:focus-visible { opacity:1; }
+.msg__copy:hover { color:var(--accent-ink); text-decoration:underline; }
+
+/* customize (persona) panel */
+.customize { margin:0 20px; border:1px solid var(--border); border-radius:var(--r-sm); background:var(--surface-2); }
+.customize__summary { cursor:pointer; padding:10px 14px; font-size:12.5px; font-weight:600; color:var(--ink-2); }
+.customize[open] .customize__summary { border-bottom:1px solid var(--hairline); }
+.customize__body { padding:12px 14px; display:flex; flex-direction:column; gap:12px; }
+.customize__presets { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.customize__preset { margin:0; }
+.customize__label { font-size:11px; font-weight:650; text-transform:uppercase; letter-spacing:.06em; color:var(--ink-3); }
+.customize__form { display:flex; flex-direction:column; gap:8px; }
+.customize__input { width:100%; padding:9px 11px; background:var(--surface); border:1px solid var(--border-2);
+  border-radius:var(--r-sm); color:var(--ink); font-family:inherit; font-size:13px; line-height:1.5;
+  resize:vertical; min-height:56px; transition:border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
+.customize__input:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 4px var(--ring); }
+.customize__actions { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.customize__hint { font-size:11.5px; color:var(--ink-3); }
 
 /* empty / error states */
 .empty-chat { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center;
