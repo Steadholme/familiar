@@ -10,11 +10,6 @@
 (function () {
   "use strict";
 
-  // The pinned-conversation glyph — a STATIC, trusted constant byte-identical to the server's
-  // PIN_SVG. It carries no remote/user data, so injecting it as markup is safe; every remote or
-  // user-supplied string elsewhere is set via textContent only.
-  var PIN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
-
   // --- shared helpers --------------------------------------------------------
 
   // The page carries one double-submit CSRF token; every form embeds it, so the first field is it.
@@ -69,6 +64,11 @@
     return null;
   }
 
+  function closeMenu(el) {
+    var menu = el && el.closest ? el.closest("details.menu") : null;
+    if (menu) menu.removeAttribute("open");
+  }
+
   // --- toast (success / failure feedback) -----------------------------------
   // Text is set via textContent, so any remote/user string is inert.
   function toast(message, kind) {
@@ -105,19 +105,29 @@
   }
 
   // --- character counters ----------------------------------------------------
+  function fitComposerInput(el) {
+    if (!el || !el.classList || !el.classList.contains("composer__input")) return;
+    el.style.height = "auto";
+    el.style.height = el.scrollHeight + "px";
+  }
+
   function attachCounter(el) {
     if (!el || el.getAttribute("data-counter") === "on") return;
     var max = parseInt(el.getAttribute("maxlength"), 10);
     if (!max || max <= 0) return;
     el.setAttribute("data-counter", "on");
+    var warnAt = Math.floor(max * 0.9);
     var c = document.createElement("span");
     c.className = "charcount";
     c.setAttribute("aria-hidden", "true");
+    c.hidden = true;
     if (el.parentNode) el.parentNode.insertBefore(c, el.nextSibling);
     var update = function () {
       var n = (el.value || "").length;
       c.textContent = n + " / " + max;
-      c.classList.toggle("charcount--warn", n >= Math.floor(max * 0.9));
+      c.hidden = n < warnAt;
+      c.classList.toggle("charcount--warn", n >= warnAt);
+      fitComposerInput(el);
     };
     el.addEventListener("input", update);
     update();
@@ -241,46 +251,10 @@
     });
   }
 
-  // --- optimistic pin / rename / delete --------------------------------------
+  // --- enhanced pin / rename / delete ----------------------------------------
   function threadConvId() {
     var thread = document.querySelector(".thread");
     return thread ? thread.getAttribute("data-conv-id") : null;
-  }
-
-  function resortSidebar() {
-    var list = document.querySelector(".conv-list");
-    if (!list) return;
-    var items = Array.prototype.slice.call(list.querySelectorAll(".conv-item"));
-    items
-      .map(function (el, i) {
-        return { el: el, i: i, p: el.getAttribute("data-pinned") === "true" ? 1 : 0 };
-      })
-      .sort(function (a, b) {
-        return b.p - a.p || a.i - b.i; // pinned first, else keep current (recency) order
-      })
-      .forEach(function (o) {
-        list.appendChild(o.el);
-      });
-  }
-
-  function applyPinState(convId, pinned) {
-    var item = sidebarItem(convId);
-    if (item) {
-      item.setAttribute("data-pinned", pinned ? "true" : "false");
-      var titleEl = item.querySelector(".conv-item__title");
-      var existing = item.querySelector(".conv-item__pin");
-      if (pinned && !existing && titleEl) {
-        var pin = document.createElement("span");
-        pin.className = "conv-item__pin";
-        pin.title = "Pinned";
-        pin.setAttribute("aria-label", "Pinned");
-        pin.innerHTML = PIN_SVG; // trusted static constant (see top of file)
-        titleEl.insertBefore(pin, titleEl.firstChild);
-      } else if (!pinned && existing) {
-        existing.parentNode.removeChild(existing);
-      }
-    }
-    resortSidebar();
   }
 
   function initPin() {
@@ -300,8 +274,9 @@
           restore();
           var pinned = !!data.pinned;
           btn.textContent = pinned ? "Unpin" : "Pin";
-          applyPinState(convId, pinned);
+          closeMenu(form);
           toast(pinned ? "Pinned" : "Unpinned", "ok");
+          window.location.reload();
         })
         .catch(function () {
           restore();
@@ -354,6 +329,7 @@
             if (pin) st.insertBefore(pin, st.firstChild);
           }
           document.title = t + " · Familiar";
+          closeMenu(form);
           toast("Renamed", "ok");
         })
         .catch(function () {
@@ -380,7 +356,12 @@
         .then(function (r) { return r.ok ? r.json() : Promise.reject(r); })
         .then(function () {
           var item = sidebarItem(convId);
+          var group = item && item.closest ? item.closest(".conv-group") : null;
           if (item && item.parentNode) item.parentNode.removeChild(item);
+          if (group && !group.querySelector(".conv-item") && group.parentNode) {
+            group.parentNode.removeChild(group);
+          }
+          closeMenu(form);
           toast("Conversation deleted", "ok");
           swapToNextOrEmpty();
         })
@@ -465,18 +446,59 @@
   }
 
   // --- streaming composer ----------------------------------------------------
-  function nearBottom() {
-    return window.innerHeight + window.scrollY >= document.body.scrollHeight - 140;
+  function threadScroll() {
+    return document.querySelector(".thread__scroll");
   }
+
+  function nearBottom() {
+    var scroller = threadScroll();
+    return !scroller || scroller.scrollTop >= -140;
+  }
+
   function scrollToBottom() {
-    window.scrollTo(0, document.body.scrollHeight);
+    var scroller = threadScroll();
+    if (scroller) scroller.scrollTop = 0;
   }
 
   function initComposer() {
     var form = document.querySelector(".composer");
     if (!form) return; // empty state / prompts page — nothing to enhance.
 
+    var textarea = form.querySelector("textarea[name=content]");
+    var sendBtn = form.querySelector(".composer__send") || form.querySelector("button[type=submit]");
+    var stopBtn = form.querySelector(".composer__stop");
+    var streaming = false;
+
     setupPromptInsert(form);
+
+    function syncSendButton() {
+      if (!sendBtn) return;
+      var content = textarea ? textarea.value : "";
+      sendBtn.disabled = streaming || !content.trim();
+    }
+
+    function submitFromKeyboard() {
+      if (sendBtn && sendBtn.disabled) return;
+      if (form.requestSubmit) {
+        if (sendBtn) form.requestSubmit(sendBtn);
+        else form.requestSubmit();
+      } else if (sendBtn) {
+        sendBtn.click();
+      } else {
+        form.submit();
+      }
+    }
+
+    if (textarea) {
+      textarea.addEventListener("input", syncSendButton);
+      textarea.addEventListener("keydown", function (e) {
+        if ((e.key === "Enter" || e.keyCode === 13) && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          submitFromKeyboard();
+        }
+      });
+      syncSendButton();
+    }
 
     // Feature gate: need fetch + a readable body + a text decoder + urlencoding. Else native POST.
     if (!(window.fetch && window.ReadableStream && window.TextDecoder && window.FormData && window.URLSearchParams)) {
@@ -488,9 +510,6 @@
     if (!m) return;
     var convId = m[1];
     var streamUrl = "/api/conversations/" + convId + "/stream";
-
-    var sendBtn = form.querySelector(".composer__send") || form.querySelector("button[type=submit]");
-    var stopBtn = form.querySelector(".composer__stop");
 
     var liveBubble = null; // the assistant bubble element (carries the streaming caret class).
     var liveBody = null; // its body node we append tokens into.
@@ -553,7 +572,8 @@
     });
 
     function setStreaming(on) {
-      if (sendBtn) sendBtn.disabled = on;
+      streaming = on;
+      syncSendButton();
       if (stopBtn) stopBtn.hidden = !on;
     }
 

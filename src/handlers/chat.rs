@@ -146,7 +146,8 @@ pub async fn index(
     };
 
     let prompts = state.store.list_prompts(&sub).await;
-    let sidebar = render_sidebar(&convs, active.as_ref().map(|c| c.id.as_str()));
+    let now = now_secs();
+    let sidebar = render_sidebar(&convs, active.as_ref().map(|c| c.id.as_str()), now);
 
     let main = match &active {
         Some(conv) => {
@@ -1548,14 +1549,63 @@ async fn owned_action(
 /// A small "pin" glyph (Lucide-style) marking a pinned conversation in the sidebar.
 const PIN_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>"##;
 
+const SEND_SVG: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>"#;
+const STOP_SVG: &str = r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>"#;
+const STARTER_PROMPTS: [(&str, &str); 4] = [
+    (
+        "What can you do?",
+        "What can you help me with across the estate?",
+    ),
+    (
+        "Draft a blog post",
+        "Draft a short blog post announcing our latest infrastructure update.",
+    ),
+    (
+        "Plan a schedule",
+        "Schedule a reminder for tomorrow morning to review the backup logs.",
+    ),
+    (
+        "Compose a mail",
+        "Draft a short email to the team summarizing this week's changes.",
+    ),
+];
+
+fn conv_bucket(now: i64, updated_at: i64) -> (&'static str, &'static str) {
+    match now / 86_400 - updated_at / 86_400 {
+        0 => ("today", "Today"),
+        1 => ("yesterday", "Yesterday"),
+        2..=7 => ("week", "Previous 7 days"),
+        8..=30 => ("month", "Previous 30 days"),
+        _ => ("older", "Older"),
+    }
+}
+
 /// Render the conversation sidebar list. Each row links to `/?c={id}`; the active one is marked and
 /// pinned ones carry a pin glyph (they already sort first, from the store).
-fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
+fn render_sidebar(convs: &[Conversation], active_id: Option<&str>, now: i64) -> String {
     if convs.is_empty() {
         return r#"<p class="conv-list__empty">No conversations yet.</p>"#.to_string();
     }
     let mut out = String::new();
+    let mut current_group: Option<&str> = None;
     for c in convs {
+        let (group_key, group_label) = if c.pinned {
+            ("pinned", "Pinned")
+        } else {
+            conv_bucket(now, c.updated_at)
+        };
+        if current_group != Some(group_key) {
+            if current_group.is_some() {
+                out.push_str("</section>");
+            }
+            out.push_str(&format!(
+                r#"<section class="conv-group" data-group="{group}">
+  <h3 class="conv-group__label">{label}</h3>"#,
+                group = group_key,
+                label = group_label,
+            ));
+            current_group = Some(group_key);
+        }
         let is_active = active_id == Some(c.id.as_str());
         let pin = if c.pinned {
             format!(
@@ -1567,15 +1617,16 @@ fn render_sidebar(convs: &[Conversation], active_id: Option<&str>) -> String {
         out.push_str(&format!(
             r#"<a class="conv-item{active}" href="/?c={id}" data-conv-id="{id}" data-pinned="{pinned}">
   <span class="conv-item__title">{pin}{title}</span>
-  <span class="conv-item__time">{time}</span>
 </a>"#,
             pinned = c.pinned,
             active = if is_active { " conv-item--active" } else { "" },
             id = esc(&c.id),
             pin = pin,
             title = esc(&c.title),
-            time = esc(&fmt_time(c.updated_at)),
         ));
+    }
+    if current_group.is_some() {
+        out.push_str("</section>");
     }
     out
 }
@@ -1591,7 +1642,7 @@ fn render_thread(
     csrf: &str,
 ) -> String {
     let bubbles = if messages.is_empty() {
-        r#"<div class="thread__hint">Send a message to start the conversation.</div>"#.to_string()
+        render_thread_welcome(&conv.id, csrf)
     } else {
         messages.iter().map(render_bubble).collect::<String>()
     };
@@ -1622,6 +1673,19 @@ fn render_thread(
     };
 
     let pin_label = if conv.pinned { "Unpin" } else { "Pin" };
+    let has_persona = !conv.system_prompt.trim().is_empty();
+    let has_knowledge = !conv.knowledge.trim().is_empty();
+    let has_share = shares.iter().any(|s| !s.revoked);
+    let tuned_chip = if has_persona || has_knowledge {
+        r#"<span class="pill pill-accent thread__chip">Tuned</span>"#
+    } else {
+        ""
+    };
+    let share_chip = if has_share {
+        r#" <span class="pill pill-accent">Active</span>"#
+    } else {
+        ""
+    };
     let customize = render_customize(conv, csrf);
     let knowledge = render_knowledge(conv, csrf);
     let share_controls = render_share_controls(conv, shares, csrf);
@@ -1629,49 +1693,69 @@ fn render_thread(
 
     format!(
         r#"<div class="thread" data-conv-id="{id}">
-  <div class="thread__head">
+  <header class="thread__head">
     <div class="thread__heading">
       <h1 class="thread__title">{title}</h1>
-      <span class="thread__count">{count} message{plural}</span>
+      {tuned_chip}
     </div>
     <div class="thread__actions">
-      <form class="rename" method="post" action="/api/conversations/{id}/rename">
-        <input type="hidden" name="csrf_token" value="{csrf}">
-        <input class="rename__input" type="text" name="title" value="{title}" maxlength="{title_max}" required aria-label="Conversation title">
-        <button class="btn btn-ghost btn-sm" type="submit">Rename</button>
-      </form>
-	      <form class="pin" method="post" action="/api/conversations/{id}/pin">
-	        <input type="hidden" name="csrf_token" value="{csrf}">
-	        <button class="btn btn-ghost btn-sm" type="submit">{pin_label}</button>
-	      </form>
-	      <a class="btn btn-ghost btn-sm" href="/api/conversations/{id}/export">Export</a>
-      <form class="delete" method="post" action="/api/conversations/{id}/delete">
-        <input type="hidden" name="csrf_token" value="{csrf}">
-        <button class="btn btn-ghost btn-sm btn-danger" type="submit">Delete</button>
-      </form>
-	    </div>
-	  </div>
-	  {customize}
-	  {knowledge}
-	  {share_controls}
-	  <div class="messages">
-	{bubbles}
-	  </div>
-  {cards}
-  {regen}
+      <details class="menu menu--controls">
+        <summary class="btn btn-ghost btn-sm">Persona &amp; knowledge</summary>
+        <div class="menu__panel menu__panel--wide">{customize}{knowledge}</div>
+      </details>
+      <details class="menu menu--share">
+        <summary class="btn btn-ghost btn-sm">Share{share_chip}</summary>
+        <div class="menu__panel">{share_controls}</div>
+      </details>
+      <details class="menu menu--more">
+        <summary class="btn btn-ghost btn-sm" aria-label="Conversation actions" title="Conversation actions">&#8943;</summary>
+        <div class="menu__panel">
+          <span class="thread__count">{count} message{plural}</span>
+          <form class="rename" method="post" action="/api/conversations/{id}/rename">
+            <input type="hidden" name="csrf_token" value="{csrf}">
+            <input class="rename__input" type="text" name="title" value="{title}" maxlength="{title_max}" required aria-label="Conversation title">
+            <button class="btn btn-ghost btn-sm" type="submit">Rename</button>
+          </form>
+          <form class="pin" method="post" action="/api/conversations/{id}/pin">
+            <input type="hidden" name="csrf_token" value="{csrf}">
+            <button class="btn btn-ghost btn-sm" type="submit">{pin_label}</button>
+          </form>
+          <a class="btn btn-ghost btn-sm menu__link" href="/api/conversations/{id}/export">Export</a>
+          <form class="delete" method="post" action="/api/conversations/{id}/delete">
+            <input type="hidden" name="csrf_token" value="{csrf}">
+            <button class="btn btn-ghost btn-sm btn-danger" type="submit">Delete</button>
+          </form>
+        </div>
+      </details>
+    </div>
+  </header>
+  <div class="thread__scroll" tabindex="0" role="log" aria-label="Conversation">
+    <div class="thread__stream">
+      <div class="messages">
+        {bubbles}
+      </div>
+      {cards}
+      {regen}
+    </div>
+  </div>
   <form class="composer" method="post" action="/api/conversations/{id}/messages">
     <input type="hidden" name="csrf_token" value="{csrf}">
-	    <textarea class="composer__input" name="content" rows="3" maxlength="8000" required placeholder="Ask Familiar about the estate&hellip;"></textarea>
-	    <div class="composer__actions">
-	      {prompt_picker}
-	      <div class="composer__buttons">
-	        <button class="btn btn-ghost composer__stop" type="button" hidden>Stop</button>
-	        <button class="btn btn-primary composer__send" type="submit">Send</button>
+    <div class="composer__box">
+      <textarea class="composer__input" name="content" rows="1" maxlength="8000" required placeholder="Message Familiar&hellip;"></textarea>
+      <div class="composer__actions">
+        <div class="composer__tools">{prompt_picker}</div>
+        <div class="composer__buttons">
+          <button class="btn composer__stop" type="button" hidden aria-label="Stop generating">{stop_svg}</button>
+          <button class="btn btn-primary composer__send" type="submit" aria-label="Send message">{send_svg}</button>
+        </div>
       </div>
     </div>
+    <p class="composer__note">Familiar answers over the sovereign model gateway.</p>
   </form>
 </div>"#,
         title = esc(&conv.title),
+        tuned_chip = tuned_chip,
+        share_chip = share_chip,
         count = messages.len(),
         plural = if messages.len() == 1 { "" } else { "s" },
         customize = customize,
@@ -1685,11 +1769,39 @@ fn render_thread(
         id = esc(&conv.id),
         csrf = esc(csrf),
         title_max = TITLE_MAX_CHARS,
+        stop_svg = STOP_SVG,
+        send_svg = SEND_SVG,
     )
 }
 
-/// Render the collapsible "Customize" persona panel: one-click preset personas + a free-text system
-/// prompt field. Opens by default when a persona is already set so it stays discoverable. Every
+fn render_thread_welcome(conv_id: &str, csrf: &str) -> String {
+    let mut chips = String::new();
+    for (label, content) in STARTER_PROMPTS {
+        chips.push_str(&format!(
+            r#"<form method="post" action="/api/conversations/{id}/messages">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button class="chip" type="submit" name="content" value="{content}">{label}</button>
+    </form>"#,
+            id = esc(conv_id),
+            csrf = esc(csrf),
+            content = esc(content),
+            label = esc(label),
+        ));
+    }
+
+    format!(
+        r#"<div class="thread__hint thread-welcome">
+  <h2 class="thread-welcome__title">How can Familiar help?</h2>
+  <p class="thread-welcome__sub">Ask about the estate, draft posts and mail, or plan schedules.</p>
+  <div class="thread-welcome__chips">
+    {chips}
+  </div>
+</div>"#,
+        chips = chips,
+    )
+}
+
+/// Render the persona panel: one-click preset personas + a free-text system prompt field. Every
 /// interpolated string is escaped; the presets post a stable `preset` id (resolved server-side).
 fn render_customize(conv: &Conversation, csrf: &str) -> String {
     let mut presets = String::new();
@@ -1709,24 +1821,21 @@ fn render_customize(conv: &Conversation, csrf: &str) -> String {
 
     let has_persona = !conv.system_prompt.trim().is_empty();
     format!(
-        r#"<details class="customize"{open}>
-    <summary class="customize__summary">Customize persona{badge}</summary>
-    <div class="customize__body">
-      <div class="customize__presets">
-        <span class="customize__label">Presets</span>
-        {presets}
-      </div>
-      <form class="customize__form" method="post" action="/api/conversations/{id}/customize">
-        <input type="hidden" name="csrf_token" value="{csrf}">
-        <textarea class="customize__input" name="system_prompt" rows="3" maxlength="{max}" placeholder="Optional system prompt for this conversation (e.g. tone, role, constraints)&hellip;" aria-label="Conversation system prompt">{persona}</textarea>
-        <div class="customize__actions">
-          <span class="customize__hint">Prepended to every reply in this chat. Leave empty for the default assistant.</span>
-          <button class="btn btn-ghost btn-sm" type="submit">Save persona</button>
-        </div>
-      </form>
+        r#"<section class="panelblock">
+  <h3 class="panelblock__title">Persona{badge}</h3>
+  <div class="customize__presets">
+    <span class="customize__label">Presets</span>
+    {presets}
+  </div>
+  <form class="customize__form" method="post" action="/api/conversations/{id}/customize">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <textarea class="customize__input" name="system_prompt" rows="3" maxlength="{max}" placeholder="Optional system prompt for this conversation (e.g. tone, role, constraints)&hellip;" aria-label="Conversation system prompt">{persona}</textarea>
+    <div class="customize__actions">
+      <span class="customize__hint">Prepended to every reply in this chat. Leave empty for the default assistant.</span>
+      <button class="btn btn-ghost btn-sm" type="submit">Save persona</button>
     </div>
-  </details>"#,
-        open = if has_persona { " open" } else { "" },
+  </form>
+</section>"#,
         badge = if has_persona {
             r#" <span class="pill pill-accent">Active</span>"#
         } else {
@@ -1744,18 +1853,17 @@ fn render_customize(conv: &Conversation, csrf: &str) -> String {
 fn render_knowledge(conv: &Conversation, csrf: &str) -> String {
     let has_knowledge = !conv.knowledge.trim().is_empty();
     format!(
-        r#"<details class="knowledge"{open}>
-    <summary class="knowledge__summary">Knowledge{badge}</summary>
-    <form class="knowledge__form" method="post" action="/api/conversations/{id}/knowledge">
-      <input type="hidden" name="csrf_token" value="{csrf}">
-      <textarea class="knowledge__input" name="knowledge" rows="4" maxlength="{max}" placeholder="Reference text Familiar should use in this conversation&hellip;" aria-label="Conversation knowledge">{knowledge}</textarea>
-      <div class="knowledge__actions">
-        <span class="knowledge__hint">Injected as reference context before the chat history. Empty clears it.</span>
-        <button class="btn btn-ghost btn-sm" type="submit">Save knowledge</button>
-      </div>
-    </form>
-  </details>"#,
-        open = if has_knowledge { " open" } else { "" },
+        r#"<section class="panelblock">
+  <h3 class="panelblock__title">Knowledge{badge}</h3>
+  <form class="knowledge__form" method="post" action="/api/conversations/{id}/knowledge">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <textarea class="knowledge__input" name="knowledge" rows="4" maxlength="{max}" placeholder="Reference text Familiar should use in this conversation&hellip;" aria-label="Conversation knowledge">{knowledge}</textarea>
+    <div class="knowledge__actions">
+      <span class="knowledge__hint">Injected as reference context before the chat history. Empty clears it.</span>
+      <button class="btn btn-ghost btn-sm" type="submit">Save knowledge</button>
+    </div>
+  </form>
+</section>"#,
         badge = if has_knowledge {
             r#" <span class="pill pill-accent">Active</span>"#
         } else {
@@ -1796,22 +1904,13 @@ fn render_share_controls(conv: &Conversation, shares: &[ConversationShare], csrf
     };
 
     format!(
-        r#"<details class="sharebox"{open}>
-    <summary class="sharebox__summary">Share conversation{badge}</summary>
-    <div class="sharebox__body">
-      <form class="sharebox__create" method="post" action="/api/conversations/{id}/share">
-        <input type="hidden" name="csrf_token" value="{csrf}">
-        <button class="btn btn-ghost btn-sm" type="submit">Create share link</button>
-      </form>
-      <div class="sharebox__links">{links}</div>
-    </div>
-  </details>"#,
-        open = if active.is_empty() { "" } else { " open" },
-        badge = if active.is_empty() {
-            ""
-        } else {
-            r#" <span class="pill pill-accent">Active</span>"#
-        },
+        r#"<div class="sharebox">
+  <form class="sharebox__create" method="post" action="/api/conversations/{id}/share">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <button class="btn btn-ghost btn-sm" type="submit">Create share link</button>
+  </form>
+  <div class="sharebox__links">{links}</div>
+</div>"#,
         id = esc(&conv.id),
         csrf = esc(csrf),
         links = links,
@@ -2078,6 +2177,117 @@ mod tests {
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
         }
+    }
+
+    fn sidebar_conv(id: &str, title: &str, pinned: bool, updated_at: i64) -> Conversation {
+        Conversation {
+            id: id.to_string(),
+            user_sub: "u1".to_string(),
+            title: title.to_string(),
+            pinned,
+            system_prompt: String::new(),
+            knowledge: String::new(),
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+
+    fn active_share() -> ConversationShare {
+        ConversationShare {
+            token: "share_tok".to_string(),
+            conversation_id: "conv_1".to_string(),
+            created_at: 1_700_000_050,
+            revoked: false,
+        }
+    }
+
+    #[test]
+    fn conv_bucket_uses_utc_day_windows() {
+        let now = 100 * 86_400;
+        assert_eq!(conv_bucket(now, now), ("today", "Today"));
+        assert_eq!(conv_bucket(now, now - 86_400), ("yesterday", "Yesterday"));
+        assert_eq!(
+            conv_bucket(now, now - 7 * 86_400),
+            ("week", "Previous 7 days")
+        );
+        assert_eq!(
+            conv_bucket(now, now - 30 * 86_400),
+            ("month", "Previous 30 days")
+        );
+        assert_eq!(conv_bucket(now, now - 31 * 86_400), ("older", "Older"));
+    }
+
+    #[test]
+    fn render_sidebar_groups_conversations_and_preserves_hooks() {
+        let now = 100 * 86_400;
+        let convs = vec![
+            sidebar_conv("pin", "Pinned <one>", true, now - 40 * 86_400),
+            sidebar_conv("today", "Today", false, now),
+            sidebar_conv("yesterday", "Yesterday", false, now - 86_400),
+            sidebar_conv("week", "Week", false, now - 7 * 86_400),
+            sidebar_conv("month", "Month", false, now - 30 * 86_400),
+            sidebar_conv("older", "Older", false, now - 31 * 86_400),
+        ];
+
+        let html = render_sidebar(&convs, Some("today"), now);
+
+        for group in ["pinned", "today", "yesterday", "week", "month", "older"] {
+            assert!(
+                html.contains(&format!(r#"data-group="{group}""#)),
+                "missing group {group}: {html}"
+            );
+        }
+        assert!(
+            html.contains(
+                r#"<a class="conv-item conv-item--active" href="/?c=today" data-conv-id="today" data-pinned="false">"#
+            ),
+            "active item keeps chat.js hooks: {html}"
+        );
+        assert!(
+            html.contains(r#"<span class="conv-item__title">Pinned &lt;one&gt;</span>"#)
+                || html.contains("Pinned &lt;one&gt;"),
+            "title escaped: {html}"
+        );
+        assert!(
+            !html.contains("conv-item__time"),
+            "inline timestamps removed"
+        );
+    }
+
+    #[test]
+    fn render_thread_uses_app_shell_markup_and_welcome_forms() {
+        let mut c = conv("Ops <chat>", "Be terse.");
+        c.knowledge = "Runbook".to_string();
+        let shares = [active_share()];
+
+        let html = render_thread(&c, &[], &[], &shares, &[], "csrf<&>");
+
+        assert!(html.contains(r#"<header class="thread__head">"#));
+        assert!(html.contains(r#"class="menu menu--controls""#));
+        assert!(html.contains("Persona &amp; knowledge"));
+        assert!(html.contains(r#"class="menu menu--share""#));
+        assert!(html.contains(r#"class="menu menu--more""#));
+        assert!(html.contains(r#"class="thread__scroll" tabindex="0" role="log""#));
+        assert!(html.contains(r#"class="pill pill-accent thread__chip">Tuned</span>"#));
+        assert!(html.contains(r#"<section class="panelblock">"#));
+        assert!(html.contains(r#"<div class="sharebox">"#));
+        assert!(!html.contains("customize__summary"));
+        assert!(!html.contains("knowledge__summary"));
+        assert!(!html.contains("sharebox__summary"));
+        assert!(html.contains(r#"class="thread__hint thread-welcome""#));
+        assert_eq!(
+            html.matches(r#"class="chip""#).count(),
+            STARTER_PROMPTS.len()
+        );
+        assert!(
+            html.contains(r#"name="content" value="What can you help me with across the estate?""#)
+        );
+        assert!(html.contains(r#"rows="1" maxlength="8000""#));
+        assert!(html.contains(r#"aria-label="Stop generating""#));
+        assert!(html.contains(r#"aria-label="Send message""#));
+        assert!(html.contains(r#"action="/api/conversations/conv_1/rename""#));
+        assert!(html.contains(r#"action="/api/conversations/conv_1/pin""#));
+        assert!(html.contains(r#"action="/api/conversations/conv_1/delete""#));
     }
 
     /// An empty persona reproduces today's behavior EXACTLY: one leading `system` message (the base

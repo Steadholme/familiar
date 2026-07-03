@@ -123,9 +123,10 @@ async fn customize_sets_persona_and_presets() {
         "Talk like a pirate."
     );
 
-    // The customize panel + presets render on the page.
+    // The persona/knowledge menu + presets render on the page.
     let (_, body) = call(&state, get_auth(&format!("/?c={conv}"), "u_quinn", "quinn@hf")).await;
-    assert!(body.contains("Customize persona"), "customize panel present");
+    assert!(body.contains(r#"class="menu menu--controls""#), "controls menu present");
+    assert!(body.contains(r#"class="customize__form""#), "customize form present");
     assert!(body.contains(">Concise<"), "preset button present");
     assert!(body.contains(">Code reviewer<"), "preset button present");
 

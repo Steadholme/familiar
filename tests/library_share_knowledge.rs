@@ -254,7 +254,8 @@ async fn public_share_snapshot_is_no_sso_escaped_and_revocable() {
         get_auth(&format!("/?c={conv}"), "u_share", "share@hf"),
     )
     .await;
-    assert!(owner_page.contains("Share conversation"));
+    assert!(owner_page.contains(r#"class="menu menu--share""#));
+    assert!(owner_page.contains("Create share link"));
     let share_path = extract_between(&owner_page, "/share/", "\"");
     let share_path = format!("/share/{share_path}");
 
