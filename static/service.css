@@ -452,3 +452,50 @@ pre, .code { font-family:var(--mono); font-size:12.5px; background:var(--surface
   .toast-host { left:16px; right:16px; bottom:16px; transform:none; width:auto; max-width:none; }
   .toast-host .toast { width:100%; }
 }
+
+/* ==========================================================================
+   Responsive补强 — service-owned narrow-screen tuning (additive only).
+   The chat grid (.chat/.chat__sidebar/.composer/.prompt-grid/.sharebox) and the
+   Flows two-column .familiar-layout already collapse above; these blocks cover
+   the remaining Familiar-OWN surfaces that stay desktop-fixed: the Flows console
+   chrome, the runs table (wide, timestamp columns), and the prompt/share page
+   heads. Desktop rules untouched. */
+
+/* tablet (<=900): shrink the Flows console + page-head chrome */
+@media (max-width:900px){
+  .console { padding:24px 16px 56px; }
+  .console__head { margin-bottom:20px; }
+  .console__head h1 { font-size:24px; }
+  .console__head .sub { font-size:14px; }
+  .prompt-page { padding:22px 16px 60px; }
+  .share-page { padding:32px 16px 60px; }
+}
+
+/* phone (<=640): stack heads, tighten cards, make the runs table scroll */
+@media (max-width:640px){
+  .console { padding:18px 12px 48px; }
+  .console__head { margin-bottom:16px; }
+  .console__head h1 { font-size:21px; }
+  .console__head .sub { font-size:13.5px; }
+
+  /* prompt library head: stack title over the back link (was space-between row) */
+  .prompt-page__head { flex-direction:column; align-items:flex-start; gap:10px; }
+  .prompt-page__head h1 { font-size:21px; }
+  .prompt-page { padding:18px 12px 56px; }
+
+  /* public share: shrink head + thread padding */
+  .share-page { padding:24px 14px 56px; }
+  .share-page__head h1 { font-size:20px; }
+  .share-page__thread { padding:16px; gap:16px; }
+
+  /* flow cards + run transcript: tighter gutters on narrow */
+  .flow-card { padding:12px 13px; }
+  .flow-card__steps { padding:10px 12px; font-size:11.5px; }
+  .run-step { padding:13px 14px; }
+  .run-step__text { padding:10px 12px; font-size:11.5px; }
+
+  /* recent-runs table: scroll inside its own body instead of forcing page overflow */
+  .card__body--list { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+  .log-table { min-width:420px; }
+  .log-table thead th, .log-table tbody td { padding:10px 12px; }
+}
