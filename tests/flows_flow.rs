@@ -53,7 +53,10 @@ async fn flows_console_renders() {
     assert!(html.contains("New flow"), "create-flow editor present");
     // The cross-surface nav lets the user move to chat.
     assert!(html.contains("href=\"/\""), "Chat surface link present");
-    assert!(html.contains("href=\"/flows\""), "Flows surface link present");
+    assert!(
+        html.contains("href=\"/flows\""),
+        "Flows surface link present"
+    );
 }
 
 #[tokio::test]
@@ -62,7 +65,9 @@ async fn create_requires_csrf() {
     // No CSRF cookie -> rejected with the branded 400 page.
     let req = Request::post("/api/flows")
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(Body::from("csrf_token=x&name=n&steps=a%3A%20do%20%7B%7Binput%7D%7D"))
+        .body(Body::from(
+            "csrf_token=x&name=n&steps=a%3A%20do%20%7B%7Binput%7D%7D",
+        ))
         .unwrap();
     let resp = router.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -90,7 +95,11 @@ async fn degraded_run_never_500s_and_renders() {
         .body(Body::from(create_body))
         .unwrap();
     let resp = router.clone().oneshot(create).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "create redirects on success");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "create redirects on success"
+    );
     assert_eq!(
         resp.headers()
             .get(axum::http::header::LOCATION)
@@ -112,7 +121,14 @@ async fn degraded_run_never_500s_and_renders() {
     let flow_id = home_html
         .split("flow_")
         .nth(1)
-        .map(|s| format!("flow_{}", s.chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>()))
+        .map(|s| {
+            format!(
+                "flow_{}",
+                s.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+            )
+        })
         .expect("a flow id is rendered");
 
     // 3. Run the flow. Relay is unreachable -> the handler must NOT 500; it redirects to the run.
@@ -123,7 +139,11 @@ async fn degraded_run_never_500s_and_renders() {
         .body(Body::from(run_body))
         .unwrap();
     let run_resp = router.clone().oneshot(run).await.unwrap();
-    assert_eq!(run_resp.status(), StatusCode::SEE_OTHER, "run redirects, never 500");
+    assert_eq!(
+        run_resp.status(),
+        StatusCode::SEE_OTHER,
+        "run redirects, never 500"
+    );
     let location = run_resp
         .headers()
         .get(axum::http::header::LOCATION)
@@ -131,7 +151,10 @@ async fn degraded_run_never_500s_and_renders() {
         .to_str()
         .unwrap()
         .to_string();
-    assert!(location.starts_with("/flows/run/run_"), "rebased run transcript path");
+    assert!(
+        location.starts_with("/flows/run/run_"),
+        "rebased run transcript path"
+    );
 
     // 4. The transcript renders: degraded status, both step names, and the interpolated prompt.
     let view = router
@@ -168,5 +191,9 @@ async fn csrf_mismatch_is_rejected() {
         .body(Body::from(body))
         .unwrap();
     let resp = router.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "mismatched CSRF rejected");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "mismatched CSRF rejected"
+    );
 }

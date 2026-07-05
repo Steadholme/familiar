@@ -46,7 +46,10 @@ async fn blog_action_proposed_confirmed_and_committed_through_link() {
     let conv_id = open_chat(&state, "u_al", "al@hf").await;
 
     // A `/blog` slash-command is PROPOSED, not chatted.
-    let body = form(&[("content", "/blog the estate topology"), ("csrf_token", CSRF)]);
+    let body = form(&[
+        ("content", "/blog the estate topology"),
+        ("csrf_token", CSRF),
+    ]);
     let (status, _) = call(
         &state,
         post_csrf(
@@ -72,7 +75,10 @@ async fn blog_action_proposed_confirmed_and_committed_through_link() {
         "confirm button targets the blog app"
     );
     // The assistant narration turn is persisted too.
-    assert!(body.contains("I drafted a blog post"), "narration turn shown");
+    assert!(
+        body.contains("I drafted a blog post"),
+        "narration turn shown"
+    );
 
     // JSON history: user turn + the assistant narration (the proposal is stored separately).
     let msgs = messages(&state, &conv_id, "u_al").await;
@@ -174,7 +180,11 @@ async fn schedule_and_mail_actions_build_expected_links() {
     )
     .await;
 
-    let (status, body) = call(&state, get_auth(&format!("/?c={conv_id}"), "u_dana", "dana@hf")).await;
+    let (status, body) = call(
+        &state,
+        get_auth(&format!("/?c={conv_id}"), "u_dana", "dana@hf"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Proposed calendar event"));
     assert!(body.contains("Proposed email"));
@@ -182,7 +192,10 @@ async fn schedule_and_mail_actions_build_expected_links() {
         body.contains("https://cal.w33d.xyz/new?title=Standup&amp;starts_at=2026-07-02%2009%3A00"),
         "calendar deep link prefilled with starts_at"
     );
-    assert!(body.contains("When: 2026-07-02 09:00"), "schedule meta line");
+    assert!(
+        body.contains("When: 2026-07-02 09:00"),
+        "schedule meta line"
+    );
     assert!(
         body.contains("https://mail.w33d.xyz/compose?to=alice%40w33d.xyz&amp;subject=Q3%20numbers"),
         "mail deep link prefilled with to + subject"
@@ -209,8 +222,15 @@ async fn action_can_be_dismissed() {
     )
     .await;
 
-    let (_, body) = call(&state, get_auth(&format!("/?c={conv_id}"), "u_ida", "ida@hf")).await;
-    assert!(body.contains("Proposed blog post"), "NL intent proposed a card");
+    let (_, body) = call(
+        &state,
+        get_auth(&format!("/?c={conv_id}"), "u_ida", "ida@hf"),
+    )
+    .await;
+    assert!(
+        body.contains("Proposed blog post"),
+        "NL intent proposed a card"
+    );
     let action_id = extract_action_id(&body);
 
     // Dismiss: 303 back to the thread.
@@ -225,12 +245,21 @@ async fn action_can_be_dismissed() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
         Some(format!("/?c={conv_id}").as_str())
     );
 
-    let (_, body) = call(&state, get_auth(&format!("/?c={conv_id}"), "u_ida", "ida@hf")).await;
-    assert!(!body.contains("Proposed blog post"), "dismissed card is gone");
+    let (_, body) = call(
+        &state,
+        get_auth(&format!("/?c={conv_id}"), "u_ida", "ida@hf"),
+    )
+    .await;
+    assert!(
+        !body.contains("Proposed blog post"),
+        "dismissed card is gone"
+    );
 }
 
 #[tokio::test]
@@ -239,7 +268,10 @@ async fn ordinary_message_is_not_proposed_as_an_action() {
     let conv_id = open_chat(&state, "u_bo", "bo@hf").await;
 
     // No action keyword -> normal chat (Relay down -> graceful note), NO action card.
-    let body = form(&[("content", "what is the estate topology?"), ("csrf_token", CSRF)]);
+    let body = form(&[
+        ("content", "what is the estate topology?"),
+        ("csrf_token", CSRF),
+    ]);
     call(
         &state,
         post_csrf(
@@ -254,7 +286,10 @@ async fn ordinary_message_is_not_proposed_as_an_action() {
     // `/actions/` only appears in a rendered confirm form, never in the inlined CSS.
     assert!(!body.contains("/actions/"), "no action proposed");
     assert!(!body.contains("Proposed blog post"), "no confirm card");
-    assert!(body.contains("temporarily unavailable"), "normal chat degrade path");
+    assert!(
+        body.contains("temporarily unavailable"),
+        "normal chat degrade path"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -320,7 +355,9 @@ fn post_csrf(uri: &str, body: &str, ident: Option<(&str, &str)>) -> Request<Body
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::COOKIE, format!("__Host-csrf={CSRF}"));
     if let Some((sub, email)) = ident {
-        b = b.header("x-auth-subject", sub).header("x-auth-email", email);
+        b = b
+            .header("x-auth-subject", sub)
+            .header("x-auth-email", email);
     }
     b.body(Body::from(body.to_string())).unwrap()
 }
@@ -338,7 +375,9 @@ fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                o.push(b as char)
+            }
             b' ' => o.push('+'),
             _ => o.push_str(&format!("%{b:02X}")),
         }

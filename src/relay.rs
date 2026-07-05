@@ -198,7 +198,9 @@ mod tests {
         );
         // The role-only, finish, usage, and `[DONE]` frames carry no content — all skipped.
         assert_eq!(
-            parse_delta(r#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#),
+            parse_delta(
+                r#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#
+            ),
             None
         );
         assert_eq!(

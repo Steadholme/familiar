@@ -149,7 +149,10 @@ mod tests {
     #[test]
     fn escapes_raw_html_script() {
         let html = render_html("ok <script>alert(1)</script> done");
-        assert!(!html.contains("<script>"), "raw script tag must not survive");
+        assert!(
+            !html.contains("<script>"),
+            "raw script tag must not survive"
+        );
         assert!(html.contains("&lt;script&gt;"));
     }
 
@@ -181,7 +184,10 @@ mod tests {
     #[test]
     fn derive_auto_title_keeps_first_words() {
         // Fewer than the word cap: kept verbatim, no ellipsis.
-        assert_eq!(derive_auto_title("  How do I   restart  ", 6, 60), "How do I restart");
+        assert_eq!(
+            derive_auto_title("  How do I   restart  ", 6, 60),
+            "How do I restart"
+        );
         // More than the word cap: first N words + ellipsis.
         assert_eq!(
             derive_auto_title("please explain the estate topology to me in detail", 6, 60),

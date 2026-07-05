@@ -76,7 +76,9 @@ pub fn parse_steps(dsl: &str) -> Result<Vec<Step>, String> {
             ));
         }
         if name == "input" {
-            return Err(format!("line {lineno}: `input` is reserved for the run input"));
+            return Err(format!(
+                "line {lineno}: `input` is reserved for the run input"
+            ));
         }
         if prompt.is_empty() {
             return Err(format!("line {lineno}: prompt for `{name}` is empty"));
@@ -156,7 +158,11 @@ pub async fn run_flow(
         // Only a successful step contributes a usable variable / overall output.
         vars.insert(
             step.name.clone(),
-            if ok { completion.clone() } else { String::new() },
+            if ok {
+                completion.clone()
+            } else {
+                String::new()
+            },
         );
         if ok {
             output = completion.clone();
@@ -170,7 +176,11 @@ pub async fn run_flow(
     }
 
     RunOutcome {
-        status: if degraded { STATUS_DEGRADED } else { STATUS_DONE },
+        status: if degraded {
+            STATUS_DEGRADED
+        } else {
+            STATUS_DONE
+        },
         output,
         results,
     }
@@ -216,7 +226,10 @@ mod tests {
         vars.insert("input".to_string(), "cats".to_string());
         vars.insert("draft".to_string(), "a poem".to_string());
         assert_eq!(
-            interpolate("Topic {{input}}, draft: {{ draft }}, missing: {{nope}}.", &vars),
+            interpolate(
+                "Topic {{input}}, draft: {{ draft }}, missing: {{nope}}.",
+                &vars
+            ),
             "Topic cats, draft: a poem, missing: ."
         );
         // Unterminated braces are emitted literally.

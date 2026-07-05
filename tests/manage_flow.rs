@@ -58,7 +58,11 @@ async fn pin_floats_conversation_and_guards() {
     let b = form(&[("csrf_token", CSRF)]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv_a}/pin"), &b, Some(("u_pat", "pat@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv_a}/pin"),
+            &b,
+            Some(("u_pat", "pat@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "pin redirects");
@@ -68,26 +72,40 @@ async fn pin_floats_conversation_and_guards() {
         body.find(&conv_a) < body.find(&conv_b),
         "pinned conversation floats to the top of the sidebar"
     );
-    assert!(body.contains("conv-item__pin"), "pinned row shows the pin glyph");
+    assert!(
+        body.contains("conv-item__pin"),
+        "pinned row shows the pin glyph"
+    );
     // The JSON view reflects the flag.
     assert_eq!(conv_json(&state, &conv_a, "u_pat").await["pinned"], true);
 
     // Toggle again: unpinned, recency restored.
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv_a}/pin"), &b, Some(("u_pat", "pat@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv_a}/pin"),
+            &b,
+            Some(("u_pat", "pat@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let (_, body) = call(&state, get_auth("/", "u_pat", "pat@hf")).await;
-    assert!(body.find(&conv_b) < body.find(&conv_a), "unpin restores recency");
+    assert!(
+        body.find(&conv_b) < body.find(&conv_a),
+        "unpin restores recency"
+    );
     assert_eq!(conv_json(&state, &conv_a, "u_pat").await["pinned"], false);
 
     // --- guards -------------------------------------------------------------
     // Non-owner cannot pin (404, no existence leak).
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv_a}/pin"), &b, Some(("u_evil", "e@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv_a}/pin"),
+            &b,
+            Some(("u_evil", "e@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "non-owner cannot pin");
@@ -96,7 +114,11 @@ async fn pin_floats_conversation_and_guards() {
     let bad = form(&[("csrf_token", "WRONG")]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv_a}/pin"), &bad, Some(("u_pat", "pat@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv_a}/pin"),
+            &bad,
+            Some(("u_pat", "pat@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "pin needs CSRF");
@@ -108,13 +130,23 @@ async fn customize_sets_persona_and_presets() {
     let conv = open_chat(&state, "u_quinn", "quinn@hf").await;
 
     // Default: no persona.
-    assert_eq!(conv_json(&state, &conv, "u_quinn").await["system_prompt"], "");
+    assert_eq!(
+        conv_json(&state, &conv, "u_quinn").await["system_prompt"],
+        ""
+    );
 
     // Free-text persona round-trips.
-    let b = form(&[("system_prompt", "Talk like a pirate."), ("csrf_token", CSRF)]);
+    let b = form(&[
+        ("system_prompt", "Talk like a pirate."),
+        ("csrf_token", CSRF),
+    ]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv}/customize"), &b, Some(("u_quinn", "quinn@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv}/customize"),
+            &b,
+            Some(("u_quinn", "quinn@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "customize redirects");
@@ -124,9 +156,19 @@ async fn customize_sets_persona_and_presets() {
     );
 
     // The persona/knowledge menu + presets render on the page.
-    let (_, body) = call(&state, get_auth(&format!("/?c={conv}"), "u_quinn", "quinn@hf")).await;
-    assert!(body.contains(r#"class="menu menu--controls""#), "controls menu present");
-    assert!(body.contains(r#"class="customize__form""#), "customize form present");
+    let (_, body) = call(
+        &state,
+        get_auth(&format!("/?c={conv}"), "u_quinn", "quinn@hf"),
+    )
+    .await;
+    assert!(
+        body.contains(r#"class="menu menu--controls""#),
+        "controls menu present"
+    );
+    assert!(
+        body.contains(r#"class="customize__form""#),
+        "customize form present"
+    );
     assert!(body.contains(">Concise<"), "preset button present");
     assert!(body.contains(">Code reviewer<"), "preset button present");
 
@@ -134,7 +176,11 @@ async fn customize_sets_persona_and_presets() {
     let b = form(&[("preset", "concise"), ("csrf_token", CSRF)]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv}/customize"), &b, Some(("u_quinn", "quinn@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv}/customize"),
+            &b,
+            Some(("u_quinn", "quinn@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -142,13 +188,20 @@ async fn customize_sets_persona_and_presets() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(persona.starts_with("Answer as briefly"), "preset text applied: {persona}");
+    assert!(
+        persona.starts_with("Answer as briefly"),
+        "preset text applied: {persona}"
+    );
 
     // An unknown preset id is rejected.
     let b = form(&[("preset", "nope"), ("csrf_token", CSRF)]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv}/customize"), &b, Some(("u_quinn", "quinn@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv}/customize"),
+            &b,
+            Some(("u_quinn", "quinn@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "unknown preset rejected");
@@ -157,17 +210,28 @@ async fn customize_sets_persona_and_presets() {
     let b = form(&[("system_prompt", "   "), ("csrf_token", CSRF)]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv}/customize"), &b, Some(("u_quinn", "quinn@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv}/customize"),
+            &b,
+            Some(("u_quinn", "quinn@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(conv_json(&state, &conv, "u_quinn").await["system_prompt"], "");
+    assert_eq!(
+        conv_json(&state, &conv, "u_quinn").await["system_prompt"],
+        ""
+    );
 
     // --- guards -------------------------------------------------------------
     let bad = form(&[("system_prompt", "hijack"), ("csrf_token", "WRONG")]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv}/customize"), &bad, Some(("u_quinn", "quinn@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv}/customize"),
+            &bad,
+            Some(("u_quinn", "quinn@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "customize needs CSRF");
@@ -175,7 +239,11 @@ async fn customize_sets_persona_and_presets() {
     let b = form(&[("system_prompt", "hijack"), ("csrf_token", CSRF)]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv}/customize"), &b, Some(("u_evil", "e@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv}/customize"),
+            &b,
+            Some(("u_evil", "e@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "non-owner cannot customize");
@@ -191,18 +259,37 @@ async fn export_markdown_owner_scoped_and_inert() {
     let b = form(&[("content", msg), ("csrf_token", CSRF)]);
     let (status, _) = call(
         &state,
-        post_csrf(&format!("/api/conversations/{conv}/messages"), &b, Some(("u_rex", "rex@hf"))),
+        post_csrf(
+            &format!("/api/conversations/{conv}/messages"),
+            &b,
+            Some(("u_rex", "rex@hf")),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 
     // Owner export: 200 + inert download headers + a well-formed Markdown transcript.
-    let resp = oneshot_full(&state, get_auth(&format!("/api/conversations/{conv}/export"), "u_rex", "rex@hf")).await;
+    let resp = oneshot_full(
+        &state,
+        get_auth(
+            &format!("/api/conversations/{conv}/export"),
+            "u_rex",
+            "rex@hf",
+        ),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let ctype = header_str(&resp, header::CONTENT_TYPE);
-    assert!(ctype.starts_with("text/markdown"), "served as markdown, got {ctype}");
+    assert!(
+        ctype.starts_with("text/markdown"),
+        "served as markdown, got {ctype}"
+    );
     assert!(!ctype.contains("text/html"), "never text/html");
-    assert_eq!(header_str(&resp, "x-content-type-options"), "nosniff", "sniff-proofed");
+    assert_eq!(
+        header_str(&resp, "x-content-type-options"),
+        "nosniff",
+        "sniff-proofed"
+    );
     assert!(
         header_str(&resp, header::CONTENT_DISPOSITION).contains("attachment"),
         "downloaded as an attachment, not rendered"
@@ -213,11 +300,26 @@ async fn export_markdown_owner_scoped_and_inert() {
     assert!(md.contains("## You"), "user section labeled");
     assert!(md.contains("## Familiar"), "assistant section labeled");
     // The raw user content is preserved verbatim; the download headers keep it inert (never run).
-    assert!(md.contains("<script>alert(1)</script>"), "content round-trips into the transcript");
+    assert!(
+        md.contains("<script>alert(1)</script>"),
+        "content round-trips into the transcript"
+    );
 
     // --- guards -------------------------------------------------------------
-    let resp = oneshot_full(&state, get_auth(&format!("/api/conversations/{conv}/export"), "u_evil", "e@hf")).await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "non-owner cannot export");
+    let resp = oneshot_full(
+        &state,
+        get_auth(
+            &format!("/api/conversations/{conv}/export"),
+            "u_evil",
+            "e@hf",
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "non-owner cannot export"
+    );
 
     // No identity -> 401.
     let resp = oneshot_full(
@@ -228,7 +330,11 @@ async fn export_markdown_owner_scoped_and_inert() {
             .unwrap(),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "no SSO identity -> 401");
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "no SSO identity -> 401"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -278,7 +384,9 @@ fn header_str(resp: &Response<Body>, name: impl axum::http::header::AsHeaderName
 }
 
 async fn body_string(resp: Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     String::from_utf8_lossy(&bytes).to_string()
 }
 
@@ -298,7 +406,9 @@ fn post_csrf(uri: &str, body: &str, ident: Option<(&str, &str)>) -> Request<Body
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::COOKIE, format!("__Host-csrf={CSRF}"));
     if let Some((sub, email)) = ident {
-        b = b.header("x-auth-subject", sub).header("x-auth-email", email);
+        b = b
+            .header("x-auth-subject", sub)
+            .header("x-auth-email", email);
     }
     b.body(Body::from(body.to_string())).unwrap()
 }
@@ -315,7 +425,9 @@ fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                o.push(b as char)
+            }
             b' ' => o.push('+'),
             _ => o.push_str(&format!("%{b:02X}")),
         }

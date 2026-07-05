@@ -64,7 +64,13 @@ pub async fn create_flow(
 
     let name = form.name.trim();
     if name.is_empty() {
-        return Ok(render(&state, &who, &csrf, Banner::Error("Flow name cannot be empty.")).await);
+        return Ok(render(
+            &state,
+            &who,
+            &csrf,
+            Banner::Error("Flow name cannot be empty."),
+        )
+        .await);
     }
     // Validate the step DSL up front so a flow can never be saved un-runnable.
     if let Err(e) = engine::parse_steps(&form.steps) {
@@ -175,7 +181,12 @@ pub async fn run_flow(
         )
         .await?;
 
-    tracing::info!(run = run_id, flow = flow.id, status = outcome.status, "flow run finished");
+    tracing::info!(
+        run = run_id,
+        flow = flow.id,
+        status = outcome.status,
+        "flow run finished"
+    );
     let severity_event = if outcome.status == crate::flows::model::STATUS_DEGRADED {
         AuditEvent::warning
     } else {
@@ -217,13 +228,24 @@ async fn build_dashboard(
     csrf: &str,
     banner: &Banner<'_>,
 ) -> String {
-    let flows = state.flows.list_flows(&who.subject).await.unwrap_or_default();
-    let runs = state.flows.list_runs(&who.subject).await.unwrap_or_default();
+    let flows = state
+        .flows
+        .list_flows(&who.subject)
+        .await
+        .unwrap_or_default();
+    let runs = state
+        .flows
+        .list_runs(&who.subject)
+        .await
+        .unwrap_or_default();
 
     let banner_html = match banner {
         Banner::None => String::new(),
         Banner::Error(msg) => {
-            format!("<div class=\"alert alert-danger\" role=\"alert\">{}</div>", esc(msg))
+            format!(
+                "<div class=\"alert alert-danger\" role=\"alert\">{}</div>",
+                esc(msg)
+            )
         }
     };
     let editor = render_editor(csrf);
@@ -240,7 +262,7 @@ async fn build_dashboard(
   <div class="card__head"><h2>New flow</h2></div>
   <div class="card__body">{editor}</div>
 </section>
-<div class="layout">
+<div class="familiar-layout">
   <section class="card">
     <div class="card__head"><h2>Your flows</h2></div>
     <div class="card__body">{flow_list}</div>

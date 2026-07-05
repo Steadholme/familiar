@@ -102,7 +102,10 @@ async fn full_chat_flow_in_memory() {
     // --- the thread now renders the user turn + the unavailable note -------
     let (status, body) = call(&state, get_auth(&location, "u_alice", "alice@hf")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Tell me about the estate."), "user turn shown");
+    assert!(
+        body.contains("Tell me about the estate."),
+        "user turn shown"
+    );
     assert!(
         body.contains("temporarily unavailable"),
         "graceful note persisted + rendered when Relay is down"
@@ -115,7 +118,11 @@ async fn full_chat_flow_in_memory() {
     // --- JSON history -------------------------------------------------------
     let (status, body) = call(
         &state,
-        get_auth(&format!("/api/conversations/{conv_id}"), "u_alice", "alice@hf"),
+        get_auth(
+            &format!("/api/conversations/{conv_id}"),
+            "u_alice",
+            "alice@hf",
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -129,10 +136,18 @@ async fn full_chat_flow_in_memory() {
     // --- ownership isolation: another user can't see or post --------------
     let (status, _) = call(
         &state,
-        get_auth(&format!("/api/conversations/{conv_id}"), "u_mallory", "m@hf"),
+        get_auth(
+            &format!("/api/conversations/{conv_id}"),
+            "u_mallory",
+            "m@hf",
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "non-owner sees 404 (no leak)");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "non-owner sees 404 (no leak)"
+    );
 
     let body = form(&[("content", "hijack"), ("csrf_token", CSRF)]);
     let (status, _) = call(
@@ -213,7 +228,11 @@ async fn regenerate_rename_and_delete_flow() {
     assert_eq!(status, StatusCode::SEE_OTHER, "rename redirects");
     let (status, body) = call(
         &state,
-        get_auth(&format!("/api/conversations/{conv_id}"), "u_dana", "dana@hf"),
+        get_auth(
+            &format!("/api/conversations/{conv_id}"),
+            "u_dana",
+            "dana@hf",
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -280,7 +299,11 @@ async fn regenerate_rename_and_delete_flow() {
     // Gone: the owner now gets a 404 (conversation + its messages removed).
     let (status, _) = call(
         &state,
-        get_auth(&format!("/api/conversations/{conv_id}"), "u_dana", "dana@hf"),
+        get_auth(
+            &format!("/api/conversations/{conv_id}"),
+            "u_dana",
+            "dana@hf",
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "conversation deleted");
@@ -363,7 +386,11 @@ async fn per_user_rate_cap_trips() {
     // Open a chat.
     let body = form(&[("csrf_token", CSRF)]);
     let resp = app(state.clone())
-        .oneshot(post_csrf("/api/conversations", &body, Some(("u_c", "c@hf"))))
+        .oneshot(post_csrf(
+            "/api/conversations",
+            &body,
+            Some(("u_c", "c@hf")),
+        ))
         .await
         .unwrap();
     let conv_id = resp
@@ -456,7 +483,9 @@ fn post_csrf(uri: &str, body: &str, ident: Option<(&str, &str)>) -> Request<Body
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::COOKIE, format!("__Host-csrf={CSRF}"));
     if let Some((sub, email)) = ident {
-        b = b.header("x-auth-subject", sub).header("x-auth-email", email);
+        b = b
+            .header("x-auth-subject", sub)
+            .header("x-auth-email", email);
     }
     b.body(Body::from(body.to_string())).unwrap()
 }
@@ -474,7 +503,9 @@ fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                o.push(b as char)
+            }
             b' ' => o.push('+'),
             _ => o.push_str(&format!("%{b:02X}")),
         }

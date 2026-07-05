@@ -114,7 +114,11 @@ impl FlowStore for InMemoryFlowStore {
             .filter(|f| f.created_by == created_by)
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         v.truncate(LIST_LIMIT);
         Ok(v)
     }
@@ -165,7 +169,11 @@ impl FlowStore for InMemoryFlowStore {
             .filter(|r| owned.iter().any(|id| id == &r.flow_id))
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         v.truncate(RUN_LIST_LIMIT);
         Ok(v)
     }
@@ -433,7 +441,10 @@ mod tests {
         let alice = store.list_flows("alice").await.unwrap();
         assert_eq!(alice.len(), 1);
         assert_eq!(alice[0].id, "f1");
-        assert_eq!(store.get_flow("f2").await.unwrap().unwrap().created_by, "bob");
+        assert_eq!(
+            store.get_flow("f2").await.unwrap().unwrap().created_by,
+            "bob"
+        );
     }
 
     #[tokio::test]

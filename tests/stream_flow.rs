@@ -89,9 +89,15 @@ async fn stream_send_persists_and_frames_sse() {
         "the degraded note is streamed when Relay is down"
     );
     assert!(sse.contains("\"done\":true"), "terminal done event present");
-    assert!(sse.contains(&conv_id), "done event carries the conversation id");
+    assert!(
+        sse.contains(&conv_id),
+        "done event carries the conversation id"
+    );
     // The reassembled token text is inert on the wire (escaped inside JSON); no live <script> tag.
-    assert!(!sse.contains("<script>alert(1)</script>"), "no raw markup on the wire");
+    assert!(
+        !sse.contains("<script>alert(1)</script>"),
+        "no raw markup on the wire"
+    );
 
     // --- history: user + assistant persisted EXACTLY like the one-shot path ---------------------
     let (status, hbody) = call(
@@ -102,12 +108,22 @@ async fn stream_send_persists_and_frames_sse() {
     assert_eq!(status, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&hbody).unwrap();
     let messages = v["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2, "user + assistant persisted by the stream path");
+    assert_eq!(
+        messages.len(),
+        2,
+        "user + assistant persisted by the stream path"
+    );
     assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[0]["content"], "Explain the estate. <script>alert(1)</script>");
+    assert_eq!(
+        messages[0]["content"],
+        "Explain the estate. <script>alert(1)</script>"
+    );
     assert_eq!(messages[1]["role"], "assistant");
     assert!(
-        messages[1]["content"].as_str().unwrap().contains("temporarily unavailable"),
+        messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("temporarily unavailable"),
         "the degraded note is the persisted assistant turn"
     );
 }
@@ -168,11 +184,19 @@ async fn stream_send_enforces_guards() {
     // History untouched by the rejected attempts (chat still empty).
     let (_, hbody) = call(
         &state,
-        get_auth(&format!("/api/conversations/{conv_id}"), "u_gwen", "gwen@hf"),
+        get_auth(
+            &format!("/api/conversations/{conv_id}"),
+            "u_gwen",
+            "gwen@hf",
+        ),
     )
     .await;
     let v: serde_json::Value = serde_json::from_str(&hbody).unwrap();
-    assert_eq!(v["messages"].as_array().unwrap().len(), 0, "no writes on guard failure");
+    assert_eq!(
+        v["messages"].as_array().unwrap().len(),
+        0,
+        "no writes on guard failure"
+    );
 }
 
 // A complete OpenAI-style SSE stream (role chunk, two content deltas, finish chunk, usage, [DONE])
@@ -217,12 +241,24 @@ async fn native_stream_forwards_deltas_and_persists() {
 
     // Each Relay `delta.content` is forwarded to the browser as a `data: {"t":"…"}` token event —
     // the SAME contract chat.js consumed before, now fed by the NATIVE stream.
-    assert!(sse.contains("\"t\":\"Hello \""), "first delta token forwarded");
-    assert!(sse.contains("\"t\":\"operator.\""), "second delta token forwarded");
+    assert!(
+        sse.contains("\"t\":\"Hello \""),
+        "first delta token forwarded"
+    );
+    assert!(
+        sse.contains("\"t\":\"operator.\""),
+        "second delta token forwarded"
+    );
     // The role/finish/usage/[DONE] frames carry no content, so they never reach the browser as tokens.
-    assert!(!sse.contains("relay-stub"), "no non-content frame leaks as a token");
+    assert!(
+        !sse.contains("relay-stub"),
+        "no non-content frame leaks as a token"
+    );
     assert!(sse.contains("\"done\":true"), "terminal done event present");
-    assert!(sse.contains(&conv_id), "done event carries the conversation id");
+    assert!(
+        sse.contains(&conv_id),
+        "done event carries the conversation id"
+    );
 
     // The assembled reply is persisted as the assistant turn EXACTLY like the one-shot path.
     let (status, hbody) = call(
@@ -233,7 +269,11 @@ async fn native_stream_forwards_deltas_and_persists() {
     assert_eq!(status, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&hbody).unwrap();
     let messages = v["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2, "user + assembled assistant turn persisted");
+    assert_eq!(
+        messages.len(),
+        2,
+        "user + assembled assistant turn persisted"
+    );
     assert_eq!(messages[0]["role"], "user");
     assert_eq!(messages[0]["content"], "Who runs the estate?");
     assert_eq!(messages[1]["role"], "assistant");
@@ -267,8 +307,14 @@ async fn native_stream_midstream_error_persists_partial() {
         .unwrap();
     let sse = String::from_utf8_lossy(&bytes).to_string();
     // The tokens that DID arrive were forwarded before the break.
-    assert!(sse.contains("\"t\":\"Partial \""), "first partial token forwarded");
-    assert!(sse.contains("\"t\":\"answer\""), "second partial token forwarded");
+    assert!(
+        sse.contains("\"t\":\"Partial \""),
+        "first partial token forwarded"
+    );
+    assert!(
+        sse.contains("\"t\":\"answer\""),
+        "second partial token forwarded"
+    );
 
     // History is NEVER lost: the accumulated partial text is persisted with a clear interruption
     // note, so chat.js's reload shows the sanitized render.
@@ -281,8 +327,14 @@ async fn native_stream_midstream_error_persists_partial() {
     let messages = v["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2, "user + partial assistant turn persisted");
     let reply = messages[1]["content"].as_str().unwrap();
-    assert!(reply.contains("Partial answer"), "accumulated partial text kept: {reply}");
-    assert!(reply.contains("interrupted"), "interruption is made explicit: {reply}");
+    assert!(
+        reply.contains("Partial answer"),
+        "accumulated partial text kept: {reply}"
+    );
+    assert!(
+        reply.contains("interrupted"),
+        "interruption is made explicit: {reply}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +429,9 @@ fn post_csrf(uri: &str, body: &str, ident: Option<(&str, &str)>) -> Request<Body
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::COOKIE, format!("__Host-csrf={CSRF}"));
     if let Some((sub, email)) = ident {
-        b = b.header("x-auth-subject", sub).header("x-auth-email", email);
+        b = b
+            .header("x-auth-subject", sub)
+            .header("x-auth-email", email);
     }
     b.body(Body::from(body.to_string())).unwrap()
 }
@@ -394,7 +448,9 @@ fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                o.push(b as char)
+            }
             b' ' => o.push('+'),
             _ => o.push_str(&format!("%{b:02X}")),
         }

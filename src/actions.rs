@@ -199,8 +199,14 @@ pub fn build_draft(intent: &Intent, model_text: Option<&str>) -> Draft {
                 crate::markdown::derive_title(topic, 80)
             };
             let body = model_body.map(str::to_string).unwrap_or_else(|| {
-                let subject = if topic.is_empty() { "your topic" } else { topic };
-                format!("Draft blog post about {subject}.\n\nAdd your content here before publishing.")
+                let subject = if topic.is_empty() {
+                    "your topic"
+                } else {
+                    topic
+                };
+                format!(
+                    "Draft blog post about {subject}.\n\nAdd your content here before publishing."
+                )
             });
             (title, body)
         }

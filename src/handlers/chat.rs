@@ -26,7 +26,7 @@ use crate::config::{
     PROMPT_TITLE_MAX_CHARS, SYSTEM_PROMPT_MAX_CHARS, TITLE_MAX_CHARS, TITLE_MAX_WORDS,
 };
 use crate::error::AppError;
-use crate::handlers::{appbar, esc, fmt_time, APP_CSS, SHIELD_SVG};
+use crate::handlers::{app_css, appbar, esc, fmt_time, SHIELD_SVG};
 use crate::relay::{self, ChatMessage};
 use crate::store::{
     Conversation, ConversationShare, Message, PromptTemplate, ProposedAction, ACTION_PROPOSED,
@@ -38,7 +38,7 @@ const PROMPTS_HTML: &str = include_str!("../../templates/prompts.html");
 const SHARE_HTML: &str = include_str!("../../templates/share.html");
 
 /// Progressive-enhancement client that streams the assistant reply over SSE and degrades to the
-/// native one-shot POST. Inlined into the page (no separate static route), mirroring `APP_CSS`.
+/// native one-shot POST. Inlined into the page (no separate static route), mirroring `app_css()`.
 const CHAT_JS: &str = include_str!("../../static/chat.js");
 
 /// The graceful note shown (and persisted) when Relay is unreachable / errors. Markdown italic.
@@ -160,7 +160,7 @@ pub async fn index(
     };
 
     let page = CHAT_HTML
-        .replace("{{CSS}}", APP_CSS)
+        .replace("{{CSS}}", app_css())
         .replace("{{TOPBAR}}", &appbar("chat", &email))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{CONVERSATIONS}}", &sidebar)
@@ -183,7 +183,7 @@ pub async fn prompts_page(
     let (csrf, set_cookie) = auth::ensure_csrf(&headers);
     let prompts = state.store.list_prompts(&sub).await;
     let page = PROMPTS_HTML
-        .replace("{{CSS}}", APP_CSS)
+        .replace("{{CSS}}", app_css())
         .replace("{{TOPBAR}}", &appbar("prompts", &email))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{TITLE_MAX}}", &PROMPT_TITLE_MAX_CHARS.to_string())
@@ -2008,7 +2008,7 @@ fn render_public_share(
         fmt_time(share.created_at)
     );
     SHARE_HTML
-        .replace("{{CSS}}", APP_CSS)
+        .replace("{{CSS}}", app_css())
         .replace("{{GLYPH}}", SHIELD_SVG)
         .replace("{{TITLE}}", &esc(&conv.title))
         .replace("{{META}}", &esc(&meta))

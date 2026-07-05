@@ -116,7 +116,10 @@ async fn rename_json_updates_and_returns_normalized_title() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["title"], "Incident review");
-    assert_eq!(conv_json(&state, &conv, "u_ren").await["title"], "Incident review");
+    assert_eq!(
+        conv_json(&state, &conv, "u_ren").await["title"],
+        "Incident review"
+    );
 
     // Blank title -> 400 (nothing persisted).
     let (status, _) = call(
@@ -129,7 +132,10 @@ async fn rename_json_updates_and_returns_normalized_title() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "blank title rejected");
-    assert_eq!(conv_json(&state, &conv, "u_ren").await["title"], "Incident review");
+    assert_eq!(
+        conv_json(&state, &conv, "u_ren").await["title"],
+        "Incident review"
+    );
 
     // Guards.
     let (status, _) = call(
@@ -259,7 +265,9 @@ fn post_csrf(uri: &str, body: &str, ident: Option<(&str, &str)>) -> Request<Body
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::COOKIE, format!("__Host-csrf={CSRF}"));
     if let Some((sub, email)) = ident {
-        b = b.header("x-auth-subject", sub).header("x-auth-email", email);
+        b = b
+            .header("x-auth-subject", sub)
+            .header("x-auth-email", email);
     }
     b.body(Body::from(body.to_string())).unwrap()
 }
@@ -276,7 +284,9 @@ fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                o.push(b as char)
+            }
             b' ' => o.push('+'),
             _ => o.push_str(&format!("%{b:02X}")),
         }

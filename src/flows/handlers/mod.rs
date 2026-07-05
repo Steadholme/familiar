@@ -5,19 +5,19 @@
 //! - [`runs`] — a single run's transcript at `/flows/run/{id}` (each step's prompt + completion).
 //!
 //! These keep cascade's own page/error shells and small render helpers, but REUSE Familiar's shared
-//! [`crate::handlers::APP_CSS`], [`crate::handlers::esc`], and the shared v2 [`crate::handlers::appbar`]
+//! [`crate::handlers::app_css`], [`crate::handlers::esc`], and the shared v2 [`crate::handlers::appbar`]
 //! (so the chrome is identical across surfaces) — the CSS is never duplicated. All producer-supplied
 //! text (flow names, prompts, completions) is HTML-escaped on render — the console injects NO raw HTML.
 
 pub mod console;
 pub mod runs;
 
+use axum::http::header;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
-use axum::http::header;
 
 use crate::flows::model::{STATUS_DEGRADED, STATUS_DONE, STATUS_RUNNING};
-use crate::handlers::{appbar, esc, APP_CSS};
+use crate::handlers::{app_css, appbar, esc};
 
 /// Branded page + error shells (flows-specific; the chat surface keeps its own templates).
 const PAGE_HTML: &str = include_str!("../../../templates/flows.html");
@@ -104,7 +104,7 @@ pub fn short(s: &str, n: usize) -> String {
 /// content HTML.
 pub fn page(title: &str, email: Option<&str>, body: &str) -> String {
     PAGE_HTML
-        .replace("{{CSS}}", APP_CSS)
+        .replace("{{CSS}}", app_css())
         .replace("{{APPBAR}}", &appbar("flows", email.unwrap_or("")))
         .replace("{{TITLE}}", &esc(title))
         .replace("{{BODY}}", body)
@@ -137,7 +137,7 @@ pub fn render_error(
     email: Option<&str>,
 ) -> (StatusCode, Html<String>) {
     let body = ERROR_HTML
-        .replace("{{CSS}}", APP_CSS)
+        .replace("{{CSS}}", app_css())
         .replace("{{APPBAR}}", &appbar("flows", email.unwrap_or("")))
         .replace("{{STATUS}}", &status.as_u16().to_string())
         .replace("{{HEADING}}", &esc(heading))
