@@ -136,7 +136,7 @@ pre, .code { font-family:var(--mono); font-size:12.5px; background:var(--surface
 .msg { display:flex; flex-direction:column; gap:6px; max-width:80%; }
 .msg--user { align-self:flex-end; align-items:flex-end; }
 .msg--assistant, .msg--system { align-self:flex-start; align-items:flex-start; }
-.msg__meta { display:flex; align-items:center; gap:8px; font-size:11.5px; color:var(--ink-3); }
+.msg__meta { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:11.5px; color:var(--ink-3); }
 .msg__role { font-weight:650; letter-spacing:.02em; color:var(--ink-2); }
 .msg__time { font-size:11.5px; color:var(--ink-3); }
 .msg__body { padding:11px 15px; border-radius:var(--r); font-size:14px; line-height:1.65;
@@ -210,6 +210,17 @@ pre, .code { font-family:var(--mono); font-size:12.5px; background:var(--surface
   opacity:0; transition:opacity var(--dur) var(--ease), color var(--dur) var(--ease); }
 .msg:hover .msg__copy, .msg__copy:focus-visible { opacity:1; }
 .msg__copy:hover { color:var(--accent-ink); text-decoration:underline; }
+.msg__editwrap { position:relative; }
+.msg__editwrap[open] { flex-basis:100%; display:flex; flex-direction:column; align-items:flex-end; }
+.msg__edit { list-style:none; cursor:pointer; font-family:inherit; font-size:11px; font-weight:600;
+  color:var(--ink-3); opacity:0; transition:opacity var(--dur) var(--ease), color var(--dur) var(--ease); }
+.msg__edit::-webkit-details-marker { display:none; }
+.msg:hover .msg__edit, .msg__edit:focus-visible, .msg__editwrap[open] .msg__edit { opacity:1; }
+.msg__edit:hover, .msg__editwrap[open] .msg__edit { color:var(--accent-ink); text-decoration:underline; }
+.msg__editform { width:min(360px, 76vw); display:flex; flex-direction:column; gap:8px; margin-top:8px;
+  padding:10px; background:var(--surface);
+  border:1px solid var(--border); border-radius:var(--r-sm); box-shadow:var(--sh-xs); }
+.msg__editinput { min-height:76px; font-size:13px; }
 
 /* customize (persona) panel — lives inside .menu__panel panelblocks */
 .customize__presets { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }

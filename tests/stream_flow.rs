@@ -284,6 +284,91 @@ async fn native_stream_forwards_deltas_and_persists() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_stream_truncates_and_persists_fresh_reply() {
+    let relay_url = spawn_relay_sse(RELAY_SSE).await;
+    let state = state_with_relay(&relay_url);
+    let conv_id = open_chat(&state, "u_edit_stream", "edit-stream@hf").await;
+
+    let body = form(&[("content", "first streamed question"), ("csrf_token", CSRF)]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf(
+            &format!("/api/conversations/{conv_id}/stream"),
+            &body,
+            Some(("u_edit_stream", "edit-stream@hf")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+
+    let body = form(&[
+        ("content", "second streamed question"),
+        ("csrf_token", CSRF),
+    ]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf(
+            &format!("/api/conversations/{conv_id}/stream"),
+            &body,
+            Some(("u_edit_stream", "edit-stream@hf")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+
+    let before = messages(&state, &conv_id, "u_edit_stream").await;
+    assert_eq!(before.len(), 4, "seed thread has two user/assistant pairs");
+    let first_user_id = before[0]["id"].as_str().unwrap().to_string();
+    let second_user_id = before[2]["id"].as_str().unwrap().to_string();
+
+    let body = form(&[
+        ("content", "edited streamed question"),
+        ("csrf_token", CSRF),
+    ]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/{first_user_id}/edit/stream"),
+            &body,
+            Some(("u_edit_stream", "edit-stream@hf")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "edit stream returns SSE");
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "text/event-stream"
+    );
+
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let sse = String::from_utf8_lossy(&bytes).to_string();
+    assert!(
+        sse.contains("\"t\":\"Hello \"") && sse.contains("\"t\":\"operator.\""),
+        "fresh native reply is streamed"
+    );
+    assert!(sse.contains("\"done\":true"), "terminal done event present");
+
+    let after = messages(&state, &conv_id, "u_edit_stream").await;
+    assert_eq!(after.len(), 2, "edit stream truncates lower tail");
+    assert_eq!(after[0]["role"], "user");
+    assert_eq!(after[0]["content"], "edited streamed question");
+    assert_eq!(after[1]["role"], "assistant");
+    assert_eq!(after[1]["content"], "Hello operator.");
+    assert!(
+        after.iter().all(|m| m["id"] != second_user_id),
+        "the second user turn was removed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_stream_midstream_error_persists_partial() {
     // A mock Relay that streams two deltas then drops the connection before its declared
     // Content-Length — the client surfaces a mid-stream transport error.
@@ -411,6 +496,17 @@ async fn call(state: &AppState, req: Request<Body>) -> (StatusCode, String) {
         .await
         .unwrap();
     (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn messages(state: &AppState, conv_id: &str, sub: &str) -> Vec<serde_json::Value> {
+    let (status, body) = call(
+        state,
+        get_auth(&format!("/api/conversations/{conv_id}"), sub, "x@hf"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    v["messages"].as_array().cloned().unwrap_or_default()
 }
 
 fn get_auth(uri: &str, sub: &str, email: &str) -> Request<Body> {

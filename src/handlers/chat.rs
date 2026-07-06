@@ -855,6 +855,160 @@ pub async fn regenerate_message(
 }
 
 // ---------------------------------------------------------------------------
+// POST /api/conversations/{id}/messages/{mid}/edit — truncate from an edited user turn
+// ---------------------------------------------------------------------------
+
+async fn truncate_from_user_turn(
+    state: &AppState,
+    conv_id: &str,
+    mid: &str,
+    content: &str,
+) -> Result<(), AppError> {
+    let history = state.store.list_messages(conv_id).await;
+    let Some(pos) = history.iter().position(|m| m.id == mid) else {
+        return Err(AppError::NotFound("no such message".to_string()));
+    };
+    if history[pos].role != "user" {
+        return Err(AppError::InvalidRequest(
+            "only your own messages can be edited".to_string(),
+        ));
+    }
+
+    for m in &history[pos..] {
+        state.store.delete_message(&m.id).await?;
+    }
+
+    state
+        .store
+        .add_message(&Message {
+            id: new_id("msg"),
+            conversation_id: conv_id.to_string(),
+            role: "user".to_string(),
+            content: content.to_string(),
+            created_at: now_secs(),
+        })
+        .await?;
+    Ok(())
+}
+
+/// `POST /api/conversations/{id}/messages/{mid}/edit` — replace an earlier user turn, drop
+/// everything after it, then re-ask Relay over the rebuilt history.
+pub async fn edit_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    Form(form): Form<MessageForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let content = form.content.trim().to_string();
+    if content.is_empty() {
+        return Err(AppError::InvalidRequest("message is required".to_string()));
+    }
+
+    // Regenerate calls Relay, so it draws from the same per-user bucket as a normal ask.
+    if !state.rate.allow(&sub) {
+        state.audit.emit(AuditEvent::warning(
+            "familiar.rate_limited",
+            &sub,
+            &conv.id,
+            "per-user ask bucket empty",
+        ));
+        return Err(AppError::TooManyRequests(
+            "you're sending messages too fast — wait a moment and retry".to_string(),
+        ));
+    }
+
+    truncate_from_user_turn(&state, &conv.id, &mid, &content).await?;
+    let (ok, reply_at, _reply) = generate_reply(&state, &conv.id).await?;
+    state
+        .store
+        .update_conversation(&conv.id, &conv.title, reply_at)
+        .await?;
+
+    state.audit.emit(AuditEvent::notice(
+        "familiar.edit",
+        &sub,
+        &conv.id,
+        &format!("relay={}", if ok { "ok" } else { "unavailable" }),
+    ));
+
+    Ok(redirect(&format!("/?c={}", conv.id)))
+}
+
+/// `POST /api/conversations/{id}/messages/{mid}/edit/stream` — streaming twin of
+/// [`edit_message`], with the same truncate-and-rebuild semantics.
+pub async fn edit_message_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    Form(form): Form<MessageForm>,
+) -> Result<Response, AppError> {
+    let (sub, _email) = auth::require_user(&headers)?;
+    auth::verify_csrf(&headers, &form.csrf_token)?;
+    let conv = owned_conversation(&state, &id, &sub).await?;
+
+    let content = form.content.trim().to_string();
+    if content.is_empty() {
+        return Err(AppError::InvalidRequest("message is required".to_string()));
+    }
+
+    // Regenerate calls Relay, so it draws from the same per-user bucket as a normal ask.
+    if !state.rate.allow(&sub) {
+        state.audit.emit(AuditEvent::warning(
+            "familiar.rate_limited",
+            &sub,
+            &conv.id,
+            "per-user ask bucket empty",
+        ));
+        return Err(AppError::TooManyRequests(
+            "you're sending messages too fast — wait a moment and retry".to_string(),
+        ));
+    }
+
+    let content_chars = content.chars().count();
+    truncate_from_user_turn(&state, &conv.id, &mid, &content).await?;
+    state.audit.emit(AuditEvent::notice(
+        "familiar.edit",
+        &sub,
+        &conv.id,
+        "mode=stream",
+    ));
+
+    let messages = build_messages(&state, &conv.id).await;
+    match relay::open_stream(&state.http, &state.config, &messages).await {
+        Ok(upstream) => Ok(native_stream_response(
+            state.clone(),
+            upstream,
+            conv.id,
+            conv.title.clone(),
+            sub,
+            content_chars,
+        )),
+        Err(e) => {
+            tracing::warn!(error = %e, conversation = %conv.id, "relay stream unavailable — edit one-shot fallback");
+            let (ok, reply_at, reply) = generate_reply(&state, &conv.id).await?;
+            state
+                .store
+                .update_conversation(&conv.id, &conv.title, reply_at)
+                .await?;
+            state.audit.emit(AuditEvent::info(
+                "familiar.ask",
+                &sub,
+                &conv.id,
+                &format!(
+                    "relay={} mode=stream transport=fallback",
+                    if ok { "ok" } else { "unavailable" }
+                ),
+            ));
+            Ok(sse_response(reply, conv.id))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // POST /api/conversations/{id}/rename — rename a conversation
 // ---------------------------------------------------------------------------
 
@@ -1644,7 +1798,10 @@ fn render_thread(
     let bubbles = if messages.is_empty() {
         render_thread_welcome(&conv.id, csrf)
     } else {
-        messages.iter().map(render_bubble).collect::<String>()
+        messages
+            .iter()
+            .map(|m| render_bubble(m, &conv.id, csrf))
+            .collect::<String>()
     };
 
     // Only still-`proposed` actions render as interactive confirm cards.
@@ -2092,7 +2249,7 @@ fn render_action_card(conv_id: &str, action: &ProposedAction, csrf: &str) -> Str
 
 /// Render one message bubble. User content is escaped text (whitespace preserved via CSS); the
 /// assistant reply is sanitized markdown.
-fn render_bubble(m: &Message) -> String {
+fn render_bubble(m: &Message, conv_id: &str, csrf: &str) -> String {
     let (role_class, role_label, body) = if m.role == "assistant" {
         ("assistant", "Familiar", markdown::render_html(&m.content))
     } else if m.role == "system" {
@@ -2100,14 +2257,27 @@ fn render_bubble(m: &Message) -> String {
     } else {
         ("user", "You", format!("<p>{}</p>", esc(&m.content)))
     };
+    let edit = if m.role == "user" {
+        format!(
+            r#"<details class="msg__editwrap"><summary class="msg__edit" role="button">Edit</summary><form class="msg__editform" method="post" action="/api/conversations/{cid}/messages/{mid}/edit"><input type="hidden" name="csrf_token" value="{csrf}"><textarea class="msg__editinput" name="content" rows="2" maxlength="8000" required>{content}</textarea><button class="btn btn-primary btn-sm" type="submit">Save &amp; submit</button></form></details>"#,
+            cid = esc(conv_id),
+            mid = esc(&m.id),
+            csrf = esc(csrf),
+            content = esc(&m.content),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        r#"<div class="msg msg--{cls}">
-  <div class="msg__meta"><span class="msg__role">{label}</span><span class="msg__time">{time}</span><button class="msg__copy" type="button" aria-label="Copy message">Copy</button></div>
+        r#"<div class="msg msg--{cls}" data-message-id="{mid}">
+  <div class="msg__meta"><span class="msg__role">{label}</span><span class="msg__time">{time}</span><button class="msg__copy" type="button" aria-label="Copy message">Copy</button>{edit}</div>
   <div class="msg__body markdown">{body}</div>
 </div>"#,
         cls = role_class,
+        mid = esc(&m.id),
         label = role_label,
         time = esc(&fmt_time(m.created_at)),
+        edit = edit,
         body = body,
     )
 }

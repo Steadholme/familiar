@@ -310,6 +310,214 @@ async fn regenerate_rename_and_delete_flow() {
 }
 
 #[tokio::test]
+async fn edit_user_message_truncates_and_reruns() {
+    let state = test_state();
+    let conv_id = open_chat(&state, "u_edit", "edit@hf").await;
+
+    send_message(&state, &conv_id, "u_edit", "edit@hf", "first question").await;
+    send_message(&state, &conv_id, "u_edit", "edit@hf", "second question").await;
+
+    let before = messages(&state, &conv_id, "u_edit").await;
+    assert_eq!(before.len(), 4, "two user turns + two assistant turns");
+    let user_a_id = before[0]["id"].as_str().unwrap().to_string();
+    let asst_a_id = before[1]["id"].as_str().unwrap().to_string();
+    let user_b_id = before[2]["id"].as_str().unwrap().to_string();
+    let asst_b_id = before[3]["id"].as_str().unwrap().to_string();
+
+    let body = form(&[("content", "edited first"), ("csrf_token", CSRF)]);
+    let resp = app(state.clone())
+        .oneshot(post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/{user_a_id}/edit"),
+            &body,
+            Some(("u_edit", "edit@hf")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "edit redirects");
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("/?c={conv_id}").as_str()),
+        "edit bounces back to the conversation"
+    );
+
+    let after = messages(&state, &conv_id, "u_edit").await;
+    assert_eq!(after.len(), 2, "edited user turn + fresh assistant reply");
+    assert_eq!(after[0]["role"], "user");
+    assert_eq!(after[0]["content"], "edited first");
+    assert_eq!(after[1]["role"], "assistant");
+
+    let remaining_ids = after
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        !remaining_ids.contains(&asst_a_id.as_str())
+            && !remaining_ids.contains(&user_b_id.as_str())
+            && !remaining_ids.contains(&asst_b_id.as_str()),
+        "old assistant + lower tail were removed"
+    );
+
+    let (status, page) = call(
+        &state,
+        get_auth(&format!("/?c={conv_id}"), "u_edit", "edit@hf"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("edited first"), "edited content renders");
+    assert!(
+        !page.contains("second question"),
+        "truncated tail no longer renders"
+    );
+    assert!(
+        page.contains("Save &amp; submit"),
+        "user bubbles expose the edit form"
+    );
+    assert!(
+        page.contains("data-message-id="),
+        "message id is available on the bubble"
+    );
+}
+
+#[tokio::test]
+async fn edit_requires_csrf() {
+    let state = test_state();
+    let conv_id = open_chat(&state, "u_csrf", "csrf@hf").await;
+    send_message(&state, &conv_id, "u_csrf", "csrf@hf", "original").await;
+    let user_id = messages(&state, &conv_id, "u_csrf").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let body = form(&[("content", "edited")]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/{user_id}/edit"),
+            &body,
+            Some(("u_csrf", "csrf@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "edit needs CSRF token");
+
+    let body = form(&[("content", "edited"), ("csrf_token", "WRONG")]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/{user_id}/edit"),
+            &body,
+            Some(("u_csrf", "csrf@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong CSRF rejected");
+}
+
+#[tokio::test]
+async fn edit_is_owner_scoped() {
+    let state = test_state();
+    let conv_id = open_chat(&state, "u_alice_edit", "alice@hf").await;
+    send_message(
+        &state,
+        &conv_id,
+        "u_alice_edit",
+        "alice@hf",
+        "alice question",
+    )
+    .await;
+    let user_id = messages(&state, &conv_id, "u_alice_edit").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let body = form(&[("content", "bob edit"), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/{user_id}/edit"),
+            &body,
+            Some(("u_bob", "bob@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "non-owner sees 404");
+}
+
+#[tokio::test]
+async fn edit_nonexistent_mid() {
+    let state = test_state();
+    let conv_id = open_chat(&state, "u_missing", "missing@hf").await;
+
+    let body = form(&[("content", "edited"), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/msg_missing/edit"),
+            &body,
+            Some(("u_missing", "missing@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unknown message is 404");
+}
+
+#[tokio::test]
+async fn edit_assistant_message_rejected() {
+    let state = test_state();
+    let conv_id = open_chat(&state, "u_role", "role@hf").await;
+    send_message(&state, &conv_id, "u_role", "role@hf", "cannot edit reply").await;
+    let assistant_id = messages(&state, &conv_id, "u_role").await[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let body = form(&[("content", "rewritten model words"), ("csrf_token", CSRF)]);
+    let (status, body) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/{assistant_id}/edit"),
+            &body,
+            Some(("u_role", "role@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "assistant turn rejected");
+    assert!(
+        body.contains("only your own messages can be edited"),
+        "role guard error is surfaced"
+    );
+}
+
+#[tokio::test]
+async fn edit_blank_content() {
+    let state = test_state();
+    let conv_id = open_chat(&state, "u_blank", "blank@hf").await;
+    send_message(&state, &conv_id, "u_blank", "blank@hf", "original").await;
+    let user_id = messages(&state, &conv_id, "u_blank").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let body = form(&[("content", "   "), ("csrf_token", CSRF)]);
+    let (status, body) = call(
+        &state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages/{user_id}/edit"),
+            &body,
+            Some(("u_blank", "blank@hf")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "blank edit rejected");
+    assert!(
+        body.contains("message is required"),
+        "blank-content error is surfaced"
+    );
+}
+
+#[tokio::test]
 async fn regenerate_requires_trailing_assistant_turn() {
     let state = test_state();
     // A brand-new chat has no assistant reply yet -> nothing to regenerate -> 400.
@@ -435,6 +643,20 @@ async fn open_chat(state: &AppState, sub: &str, email: &str) -> String {
         .unwrap()
         .trim_start_matches("/?c=")
         .to_string()
+}
+
+async fn send_message(state: &AppState, conv_id: &str, sub: &str, email: &str, content: &str) {
+    let body = form(&[("content", content), ("csrf_token", CSRF)]);
+    let (status, _) = call(
+        state,
+        post_csrf(
+            &format!("/api/conversations/{conv_id}/messages"),
+            &body,
+            Some((sub, email)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "message send redirects");
 }
 
 /// Fetch a conversation's messages (as owner) via the JSON history endpoint.

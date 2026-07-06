@@ -20,6 +20,7 @@
 //! - `POST /api/conversations/{id}/messages`    send a message (CSRF): store, call Relay, store reply
 //! - `POST /api/conversations/{id}/stream`      send a message (CSRF): store + call Relay, stream the reply (SSE)
 //! - `POST /api/conversations/{id}/regenerate`  drop the last assistant turn + re-ask Relay (CSRF)
+//! - `POST /api/conversations/{id}/messages/{mid}/edit` edit a user turn, truncate tail, re-ask Relay (CSRF)
 //! - `POST /api/conversations/{id}/rename`       rename a conversation (CSRF)
 //! - `POST /api/conversations/{id}/pin`          pin/unpin a conversation (CSRF, owner)
 //! - `POST /api/conversations/{id}/pin.json`      pin/unpin (JSON twin; optimistic UI)
@@ -107,6 +108,14 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/conversations/{id}/regenerate",
             post(handlers::chat::regenerate_message),
+        )
+        .route(
+            "/api/conversations/{id}/messages/{mid}/edit",
+            post(handlers::chat::edit_message),
+        )
+        .route(
+            "/api/conversations/{id}/messages/{mid}/edit/stream",
+            post(handlers::chat::edit_message_stream),
         )
         .route(
             "/api/conversations/{id}/rename",
