@@ -12,7 +12,7 @@ pub mod health;
 
 use std::sync::OnceLock;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 
 /// Familiar-only CSS layered after Odyssey's canonical font, tokens, and components.
 pub const SERVICE_CSS: &str = include_str!("../../static/service.css");
@@ -85,17 +85,53 @@ pub fn esc(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
+/// Resolve the display theme (`"light"`|`"dark"`|`"auto"`) from the request's `Cookie:` header via
+/// Odyssey's gateway-owned `__Secure-theme`. This is display-only — it lives OUTSIDE the gateway
+/// HMACs and MUST NEVER inform authn/authz/CSRF. Absent cookie → `"light"` (byte-invariant output).
+pub fn theme_of(headers: &HeaderMap) -> &'static str {
+    odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
+/// The estate three-state theme switcher (SSR, no JS): three `<a>` links to `/_gw/theme?to=…`.
+/// `current` is the resolved theme; the matching option gets `is-active` + `aria-current="true"`.
+/// The `.themeswitch` / `.themeswitch__opt` styles ship in Odyssey's vendored `APP_CSS`.
+fn themeswitch(current: &str) -> String {
+    let opt = |val: &str| -> (&'static str, &'static str) {
+        if current == val {
+            (" is-active", " aria-current=\"true\"")
+        } else {
+            ("", "")
+        }
+    };
+    let (l, lc) = opt("light");
+    let (d, dc) = opt("dark");
+    let (a, ac) = opt("auto");
+    format!(
+        r##"<div class="themeswitch" role="group" aria-label="Theme">
+  <a class="themeswitch__opt{l}" href="/_gw/theme?to=light" title="Light" aria-label="Light"{lc}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></a>
+  <a class="themeswitch__opt{d}" href="/_gw/theme?to=dark" title="Dark" aria-label="Dark"{dc}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6.5 6.5 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></a>
+  <a class="themeswitch__opt{a}" href="/_gw/theme?to=auto" title="System" aria-label="System"{ac}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg></a>
+</div>"##
+    )
+}
+
 /// Render the shared v2 app-bar for a Familiar surface.
 ///
-/// `active` selects the highlighted nav item (`"chat"` → Chat `/`, `"flows"` → Flows `/flows`) and
-/// `email` is the signed-in identity. The brand tile carries the Assistant accent + sparkles glyph
+/// `active` selects the highlighted nav item (`"chat"` → Chat `/`, `"flows"` → Flows `/flows`),
+/// `email` is the signed-in identity, and `theme` is the resolved display theme (drives the
+/// three-state switcher). The brand tile carries the Assistant accent + sparkles glyph
 /// and links to `/`; the cross-surface nav (Chat / Flows) keeps the exact same hrefs the templates
-/// already used. On the right sit an "All apps" icon button (apex portal) and a CSS focus-within
-/// avatar menu listing Account, All apps, and the PRESERVED gateway sign-out (same [`LOGOUT_URL`]).
+/// already used. On the right sit an "All apps" icon button (apex portal), the theme switcher, and a
+/// CSS focus-within avatar menu listing Account, All apps, and the PRESERVED gateway sign-out (same
+/// [`LOGOUT_URL`]).
 ///
 /// A blank/placeholder `email` (`""` or `"—"`, e.g. a no-session error page) still renders — the
 /// avatar falls back to a static user glyph and the name is omitted, never breaking the page.
-pub fn appbar(active: &str, email: &str) -> String {
+pub fn appbar(active: &str, email: &str, theme: &str) -> String {
     let nav_item = |href: &str, label: &str, key: &str, icon: &str| {
         let (cls, current) = if active == key {
             ("appnav is-active", " aria-current=\"page\"")
@@ -136,6 +172,7 @@ pub fn appbar(active: &str, email: &str) -> String {
   <div class="appbar__spacer"></div>
   <div class="appbar__right">
     <a class="iconbtn" href="https://w33d.xyz" title="All apps" aria-label="All apps">{grid}</a>
+    {themeswitch}
     <div class="usermenu">
       <button class="usermenu__btn" type="button" aria-haspopup="true">
         <span class="avatar" aria-hidden="true">{avatar}</span>
@@ -158,6 +195,7 @@ pub fn appbar(active: &str, email: &str) -> String {
         prompts_nav = nav_item("/prompts", "Prompts", "prompts", PROMPTS_ICON_SVG),
         flows_nav = nav_item("/flows", "Flows", "flows", FLOWS_ICON_SVG),
         grid = GRID_ICON_SVG,
+        themeswitch = themeswitch(theme),
         avatar = avatar_html,
         name = name_html,
         caret = CARET_ICON_SVG,
@@ -223,7 +261,7 @@ pub fn error_page(status: StatusCode, message: &str) -> String {
 </main>
 </body></html>"#,
         css = app_css(),
-        appbar = appbar("chat", "—"),
+        appbar = appbar("chat", "—", "light"),
         code = code,
         reason = esc(reason),
         msg = esc(message),

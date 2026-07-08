@@ -12,7 +12,7 @@ use axum::response::{Html, IntoResponse, Response};
 use crate::auth;
 use crate::flows::handlers::{fmt_ts, page, status_badge, FlowError};
 use crate::flows::model::{decode_transcript, StepResult};
-use crate::handlers::esc;
+use crate::handlers::{esc, theme_of};
 use crate::AppState;
 
 /// `GET /flows/run/{id}` — render a run's full transcript.
@@ -86,7 +86,8 @@ pub async fn view(
         steps = steps_html,
     );
 
-    Ok(Html(page("Run", Some(&who.email), &body)).into_response())
+    let theme = theme_of(&headers);
+    Ok(Html(page("Run", Some(&who.email), theme, &body)).into_response())
 }
 
 /// Render each step: its name, an ok/error pill, the interpolated prompt, and the completion.

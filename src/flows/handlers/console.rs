@@ -20,7 +20,7 @@ use crate::flows::handlers::{
 };
 use crate::flows::model::{Flow, Run, STATUS_RUNNING};
 use crate::flows::MAX_INPUT_CHARS;
-use crate::handlers::esc;
+use crate::handlers::{esc, theme_of};
 use crate::{new_id, now_secs, AppState};
 
 // ===========================================================================
@@ -30,7 +30,8 @@ use crate::{new_id, now_secs, AppState};
 pub async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let who = auth::identity(&headers);
     let csrf = auth::new_csrf_token();
-    render(&state, &who, &csrf, Banner::None).await
+    let theme = theme_of(&headers);
+    render(&state, &who, &csrf, theme, Banner::None).await
 }
 
 // ===========================================================================
@@ -61,6 +62,7 @@ pub async fn create_flow(
     }
     let who = auth::identity(&headers);
     let csrf = auth::new_csrf_token();
+    let theme = theme_of(&headers);
 
     let name = form.name.trim();
     if name.is_empty() {
@@ -68,6 +70,7 @@ pub async fn create_flow(
             &state,
             &who,
             &csrf,
+            theme,
             Banner::Error("Flow name cannot be empty."),
         )
         .await);
@@ -75,7 +78,7 @@ pub async fn create_flow(
     // Validate the step DSL up front so a flow can never be saved un-runnable.
     if let Err(e) = engine::parse_steps(&form.steps) {
         let msg = format!("Step DSL error: {e}");
-        return Ok(render(&state, &who, &csrf, Banner::Error(&msg)).await);
+        return Ok(render(&state, &who, &csrf, theme, Banner::Error(&msg)).await);
     }
 
     let flow = Flow {
@@ -213,13 +216,19 @@ enum Banner<'a> {
 }
 
 /// Render the dashboard (optionally with an error banner).
-async fn render(state: &AppState, who: &Identity, csrf: &str, banner: Banner<'_>) -> Response {
+async fn render(
+    state: &AppState,
+    who: &Identity,
+    csrf: &str,
+    theme: &str,
+    banner: Banner<'_>,
+) -> Response {
     let status = match banner {
         Banner::Error(_) => StatusCode::BAD_REQUEST,
         Banner::None => StatusCode::OK,
     };
     let body = build_dashboard(state, who, csrf, &banner).await;
-    html_with_csrf(status, page("Flows", Some(&who.email), &body), csrf)
+    html_with_csrf(status, page("Flows", Some(&who.email), theme, &body), csrf)
 }
 
 async fn build_dashboard(
