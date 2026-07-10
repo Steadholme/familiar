@@ -45,7 +45,12 @@ async fn body_string(resp: axum::response::Response) -> String {
 #[tokio::test]
 async fn flows_console_renders() {
     let resp = app(build_dev_state())
-        .oneshot(Request::get("/flows").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get("/flows")
+                .header("accept-language", "ja-JP, en;q=0.5")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -57,6 +62,8 @@ async fn flows_console_renders() {
         html.contains("href=\"/flows\""),
         "Flows surface link present"
     );
+    assert!(html.contains(r#"<html lang="ja">"#));
+    assert!(html.contains(r#"href="/_gw/lang?to=ja" aria-current="true""#));
 }
 
 #[tokio::test]
@@ -65,12 +72,41 @@ async fn create_requires_csrf() {
     // No CSRF cookie -> rejected with the branded 400 page.
     let req = Request::post("/api/flows")
         .header("content-type", "application/x-www-form-urlencoded")
+        .header("accept-language", "ja-JP")
         .body(Body::from(
             "csrf_token=x&name=n&steps=a%3A%20do%20%7B%7Binput%7D%7D",
         ))
         .unwrap();
     let resp = router.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let html = body_string(resp).await;
+    assert!(html.contains(r#"<html lang="ja">"#));
+    assert!(html.contains(r#"href="/_gw/lang?to=ja" aria-current="true""#));
+}
+
+#[tokio::test]
+async fn create_validation_rerender_uses_request_locale() {
+    let router = app(build_dev_state());
+    let token = auth::new_csrf_token();
+    let cookie = format!("{}={token}; __Secure-lang=zh", auth::CSRF_COOKIE);
+    let body = format!(
+        "csrf_token={}&name={}&steps={}",
+        enc(&token),
+        enc(" "),
+        enc("a: do {{input}}"),
+    );
+    let req = Request::post("/api/flows")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .header("accept-language", "ja-JP")
+        .body(Body::from(body))
+        .unwrap();
+
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let html = body_string(resp).await;
+    assert!(html.contains(r#"<html lang="zh-Hans">"#));
+    assert!(html.contains(r#"href="/_gw/lang?to=zh" aria-current="true""#));
 }
 
 #[tokio::test]
@@ -159,7 +195,12 @@ async fn degraded_run_never_500s_and_renders() {
     // 4. The transcript renders: degraded status, both step names, and the interpolated prompt.
     let view = router
         .clone()
-        .oneshot(Request::get(&location).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get(&location)
+                .header("accept-language", "zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(view.status(), StatusCode::OK);
@@ -167,6 +208,8 @@ async fn degraded_run_never_500s_and_renders() {
     assert!(html.contains("degraded"), "run is marked degraded");
     assert!(html.contains("echo"), "step name shown");
     assert!(html.contains("repeat"), "second step name shown");
+    assert!(html.contains(r#"<html lang="zh-Hans">"#));
+    assert!(html.contains(r#"href="/_gw/lang?to=zh" aria-current="true""#));
     assert!(
         html.contains("Say hi to world"),
         "the run input was interpolated into the first step prompt"

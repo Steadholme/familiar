@@ -60,6 +60,18 @@ use crate::config::{env_nonempty, Config};
 use crate::ratelimit::RateLimiter;
 use crate::store::{InMemoryStore, PgStore, Store};
 
+tokio::task_local! {
+    /// Request-scoped locale bridge for `IntoResponse` error shells, which receive no headers.
+    static REQUEST_LOCALE: odyssey::Locale;
+}
+
+/// The current request locale for branded error rendering; defaults to English outside HTTP scope.
+pub(crate) fn request_locale() -> odyssey::Locale {
+    REQUEST_LOCALE
+        .try_with(|locale| *locale)
+        .unwrap_or(odyssey::Locale::En)
+}
+
 /// Shared application state. Cheap to clone (everything behind `Arc` / cloneable handles).
 #[derive(Clone)]
 pub struct AppState {
@@ -190,21 +202,26 @@ pub fn app(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Middleware enforcing [`auth::gateway_identity_ok`] — 401 on a missing/invalid signature.
+/// Enforce [`auth::gateway_identity_ok`] and scope the resolved locale for downstream error shells.
 async fn require_gateway_sig(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    if auth::gateway_identity_ok(req.headers()) {
-        next.run(req).await
-    } else {
-        (
-            axum::http::StatusCode::UNAUTHORIZED,
-            "invalid or missing gateway identity signature",
-        )
-            .into_response()
-    }
+    let locale = handlers::locale_of(req.headers());
+    REQUEST_LOCALE
+        .scope(locale, async move {
+            use axum::response::IntoResponse;
+            if auth::gateway_identity_ok(req.headers()) {
+                next.run(req).await
+            } else {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "invalid or missing gateway identity signature",
+                )
+                    .into_response()
+            }
+        })
+        .await
 }
 
 /// Construct dev state: dev [`Config`], an empty [`InMemoryStore`], a fresh rate limiter, a reqwest

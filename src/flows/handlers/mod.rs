@@ -67,7 +67,15 @@ impl FlowError {
 impl IntoResponse for FlowError {
     fn into_response(self) -> Response {
         let (status, heading, message) = self.parts();
-        render_error(status, heading, &message, None, "light").into_response()
+        render_error(
+            status,
+            heading,
+            &message,
+            None,
+            crate::request_locale(),
+            "light",
+        )
+        .into_response()
     }
 }
 
@@ -102,12 +110,22 @@ pub fn short(s: &str, n: usize) -> String {
 /// Render the shared HTML page shell with the app-bar + cross-surface nav. `title` is the app-bar
 /// page label, `email` the signed-in identity (shown when known), `body` the already-escaped main
 /// content HTML.
-pub fn page(title: &str, email: Option<&str>, theme: &str, body: &str) -> String {
+pub fn page(
+    title: &str,
+    email: Option<&str>,
+    locale: odyssey::Locale,
+    theme: &str,
+    body: &str,
+) -> String {
     PAGE_HTML
         .replace("{{CSS}}", app_css())
+        .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
-        .replace("{{APPBAR}}", &appbar("flows", email.unwrap_or(""), theme))
+        .replace(
+            "{{APPBAR}}",
+            &appbar("flows", email.unwrap_or(""), theme, locale),
+        )
         .replace("{{TITLE}}", &esc(title))
         .replace("{{BODY}}", body)
 }
@@ -137,13 +155,18 @@ pub fn render_error(
     heading: &str,
     message: &str,
     email: Option<&str>,
+    locale: odyssey::Locale,
     theme: &str,
 ) -> (StatusCode, Html<String>) {
     let body = ERROR_HTML
         .replace("{{CSS}}", app_css())
+        .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
-        .replace("{{APPBAR}}", &appbar("flows", email.unwrap_or(""), theme))
+        .replace(
+            "{{APPBAR}}",
+            &appbar("flows", email.unwrap_or(""), theme, locale),
+        )
         .replace("{{STATUS}}", &status.as_u16().to_string())
         .replace("{{HEADING}}", &esc(heading))
         .replace("{{MESSAGE}}", &esc(message));
@@ -173,5 +196,19 @@ mod tests {
         assert!(status_badge("done").contains("state-badge--open"));
         assert!(status_badge("degraded").contains("state-badge--degraded"));
         assert!(status_badge("running").contains("state-badge--running"));
+    }
+
+    #[test]
+    fn page_shell_uses_locale_and_language_switcher() {
+        let html = page(
+            "Flows",
+            Some("user@example.test"),
+            odyssey::Locale::Ja,
+            "light",
+            "<p>body</p>",
+        );
+
+        assert!(html.contains(r#"<html lang="ja">"#));
+        assert!(html.contains(r#"href="/_gw/lang?to=ja" aria-current="true""#));
     }
 }

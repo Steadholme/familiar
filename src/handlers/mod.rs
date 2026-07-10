@@ -96,6 +96,19 @@ pub fn theme_of(headers: &HeaderMap) -> &'static str {
     )
 }
 
+/// Resolve the display locale from the gateway language cookie, then `Accept-Language`.
+/// Display-only, like [`theme_of`]: it never participates in authn/authz/CSRF decisions.
+pub fn locale_of(headers: &HeaderMap) -> odyssey::Locale {
+    odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
 /// The estate three-state theme switcher (SSR, no JS): three `<a>` links to `/_gw/theme?to=…`.
 /// `current` is the resolved theme; the matching option gets `is-active` + `aria-current="true"`.
 /// The `.themeswitch` / `.themeswitch__opt` styles ship in Odyssey's vendored `APP_CSS`.
@@ -122,8 +135,8 @@ fn themeswitch(current: &str) -> String {
 /// Render the shared v2 app-bar for a Familiar surface.
 ///
 /// `active` selects the highlighted nav item (`"chat"` → Chat `/`, `"flows"` → Flows `/flows`),
-/// `email` is the signed-in identity, and `theme` is the resolved display theme (drives the
-/// three-state switcher). The brand tile carries the Assistant accent + sparkles glyph
+/// `email` is the signed-in identity, `theme` is the resolved display theme, and `locale` drives the
+/// language switcher. The brand tile carries the Assistant accent + sparkles glyph
 /// and links to `/`; the cross-surface nav (Chat / Flows) keeps the exact same hrefs the templates
 /// already used. On the right sit an "All apps" icon button (apex portal), the theme switcher, and a
 /// CSS focus-within avatar menu listing Account, All apps, and the PRESERVED gateway sign-out (same
@@ -131,7 +144,7 @@ fn themeswitch(current: &str) -> String {
 ///
 /// A blank/placeholder `email` (`""` or `"—"`, e.g. a no-session error page) still renders — the
 /// avatar falls back to a static user glyph and the name is omitted, never breaking the page.
-pub fn appbar(active: &str, email: &str, theme: &str) -> String {
+pub fn appbar(active: &str, email: &str, theme: &str, locale: odyssey::Locale) -> String {
     let nav_item = |href: &str, label: &str, key: &str, icon: &str| {
         let (cls, current) = if active == key {
             ("appnav is-active", " aria-current=\"page\"")
@@ -173,6 +186,7 @@ pub fn appbar(active: &str, email: &str, theme: &str) -> String {
   <div class="appbar__right">
     <a class="iconbtn" href="https://w33d.xyz" title="All apps" aria-label="All apps">{grid}</a>
     {themeswitch}
+    {langswitch}
     <div class="usermenu">
       <button class="usermenu__btn" type="button" aria-haspopup="true">
         <span class="avatar" aria-hidden="true">{avatar}</span>
@@ -196,6 +210,7 @@ pub fn appbar(active: &str, email: &str, theme: &str) -> String {
         flows_nav = nav_item("/flows", "Flows", "flows", FLOWS_ICON_SVG),
         grid = GRID_ICON_SVG,
         themeswitch = themeswitch(theme),
+        langswitch = odyssey::lang_switcher(locale),
         avatar = avatar_html,
         name = name_html,
         caret = CARET_ICON_SVG,
@@ -240,12 +255,12 @@ fn month_abbr(m: time::Month) -> &'static str {
 }
 
 /// A small, branded HTML error page (used by [`crate::error::AppError`]).
-pub fn error_page(status: StatusCode, message: &str) -> String {
+pub fn error_page(status: StatusCode, message: &str, locale: odyssey::Locale) -> String {
     let code = status.as_u16();
     let reason = status.canonical_reason().unwrap_or("Error");
     format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
 <title>{code} {reason} · Familiar</title><style>{css}</style></head>
@@ -261,9 +276,55 @@ pub fn error_page(status: StatusCode, message: &str) -> String {
 </main>
 </body></html>"#,
         css = app_css(),
-        appbar = appbar("chat", "—", "light"),
+        appbar = appbar("chat", "—", "light", locale),
+        lang = locale.bcp47(),
         code = code,
         reason = esc(reason),
         msg = esc(message),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{header, HeaderValue};
+
+    #[test]
+    fn locale_of_prefers_language_cookie_and_defaults_to_english() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(locale_of(&headers), odyssey::Locale::En);
+
+        headers.insert(
+            header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("ja-JP, en;q=0.5"),
+        );
+        assert_eq!(locale_of(&headers), odyssey::Locale::Ja);
+
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("session=x; __Secure-lang=zh"),
+        );
+        assert_eq!(locale_of(&headers), odyssey::Locale::Zh);
+    }
+
+    #[test]
+    fn appbar_embeds_language_switcher_next_to_theme_switcher() {
+        let html = appbar("chat", "user@example.test", "dark", odyssey::Locale::Zh);
+
+        assert!(html.contains(r#"class="themeswitch""#));
+        assert!(html.contains(r#"class="langswitch""#));
+        assert!(html.contains(r#"href="/_gw/lang?to=zh" aria-current="true""#));
+    }
+
+    #[test]
+    fn error_page_uses_locale_bcp47_tag() {
+        let html = error_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed",
+            odyssey::Locale::Ja,
+        );
+
+        assert!(html.contains(r#"<html lang="ja">"#));
+        assert!(html.contains(r#"class="langswitch""#));
+    }
 }

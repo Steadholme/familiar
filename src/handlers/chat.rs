@@ -26,7 +26,7 @@ use crate::config::{
     PROMPT_TITLE_MAX_CHARS, SYSTEM_PROMPT_MAX_CHARS, TITLE_MAX_CHARS, TITLE_MAX_WORDS,
 };
 use crate::error::AppError;
-use crate::handlers::{app_css, appbar, esc, fmt_time, theme_of, SHIELD_SVG};
+use crate::handlers::{app_css, appbar, esc, fmt_time, locale_of, theme_of, SHIELD_SVG};
 use crate::relay::{self, ChatMessage};
 use crate::store::{
     Conversation, ConversationShare, Message, PromptTemplate, ProposedAction, ACTION_PROPOSED,
@@ -159,12 +159,14 @@ pub async fn index(
         None => render_empty(&csrf),
     };
 
+    let locale = locale_of(&headers);
     let theme = theme_of(&headers);
     let page = CHAT_HTML
         .replace("{{CSS}}", app_css())
+        .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
-        .replace("{{TOPBAR}}", &appbar("chat", &email, theme))
+        .replace("{{TOPBAR}}", &appbar("chat", &email, theme, locale))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{CONVERSATIONS}}", &sidebar)
         .replace("{{MAIN}}", &main)
@@ -185,12 +187,14 @@ pub async fn prompts_page(
     let (sub, email) = auth::require_user(&headers)?;
     let (csrf, set_cookie) = auth::ensure_csrf(&headers);
     let prompts = state.store.list_prompts(&sub).await;
+    let locale = locale_of(&headers);
     let theme = theme_of(&headers);
     let page = PROMPTS_HTML
         .replace("{{CSS}}", app_css())
+        .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
-        .replace("{{TOPBAR}}", &appbar("prompts", &email, theme))
+        .replace("{{TOPBAR}}", &appbar("prompts", &email, theme, locale))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{TITLE_MAX}}", &PROMPT_TITLE_MAX_CHARS.to_string())
         .replace("{{BODY_MAX}}", &PROMPT_BODY_MAX_CHARS.to_string())
@@ -1250,8 +1254,9 @@ pub async fn public_share(
         .await
         .ok_or_else(|| AppError::NotFound("no such conversation".to_string()))?;
     let messages = state.store.list_messages(&conv.id).await;
+    let locale = locale_of(&headers);
     let theme = theme_of(&headers);
-    Ok(Html(render_public_share(&conv, &messages, &share, theme)).into_response())
+    Ok(Html(render_public_share(&conv, &messages, &share, locale, theme)).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -2160,6 +2165,7 @@ fn render_public_share(
     conv: &Conversation,
     messages: &[Message],
     share: &ConversationShare,
+    locale: odyssey::Locale,
     theme: &str,
 ) -> String {
     let bubbles = if messages.is_empty() {
@@ -2175,6 +2181,7 @@ fn render_public_share(
     );
     SHARE_HTML
         .replace("{{CSS}}", app_css())
+        .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
         .replace("{{GLYPH}}", SHIELD_SVG)
@@ -2469,6 +2476,19 @@ mod tests {
         assert!(html.contains(r#"action="/api/conversations/conv_1/rename""#));
         assert!(html.contains(r#"action="/api/conversations/conv_1/pin""#));
         assert!(html.contains(r#"action="/api/conversations/conv_1/delete""#));
+    }
+
+    #[test]
+    fn public_share_shell_uses_locale_bcp47_tag() {
+        let html = render_public_share(
+            &conv("Shared", ""),
+            &[],
+            &active_share(),
+            odyssey::Locale::Zh,
+            "light",
+        );
+
+        assert!(html.contains(r#"<html lang="zh-Hans">"#));
     }
 
     /// An empty persona reproduces today's behavior EXACTLY: one leading `system` message (the base

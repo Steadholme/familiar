@@ -51,7 +51,7 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, description, www_authenticate) = self.parts();
-        let body = crate::handlers::error_page(status, &description);
+        let body = crate::handlers::error_page(status, &description, crate::request_locale());
         let mut response = (status, Html(body)).into_response();
         if www_authenticate {
             response

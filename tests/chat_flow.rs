@@ -52,9 +52,15 @@ async fn full_chat_flow_in_memory() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "no X-Auth -> 401");
 
     // --- GET / with identity: empty state ----------------------------------
-    let (status, body) = call(&state, get_auth("/", "u_alice", "alice@hf")).await;
+    let (status, body) = call(
+        &state,
+        get_auth_with_language("/", "u_alice", "alice@hf", "zh-CN, en;q=0.5"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Start a new chat"), "empty-state CTA");
+    assert!(body.contains(r#"<html lang="zh-Hans">"#));
+    assert!(body.contains(r#"href="/_gw/lang?to=zh" aria-current="true""#));
 
     // --- POST new chat without CSRF -> 401 ---------------------------------
     let body = form(&[("csrf_token", "WRONG")]);
@@ -693,6 +699,21 @@ fn get_auth(uri: &str, sub: &str, email: &str) -> Request<Body> {
         .uri(uri)
         .header("x-auth-subject", sub)
         .header("x-auth-email", email)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn get_auth_with_language(
+    uri: &str,
+    sub: &str,
+    email: &str,
+    accept_language: &str,
+) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header("x-auth-subject", sub)
+        .header("x-auth-email", email)
+        .header(header::ACCEPT_LANGUAGE, accept_language)
         .body(Body::empty())
         .unwrap()
 }

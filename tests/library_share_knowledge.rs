@@ -37,10 +37,16 @@ async fn prompt_library_crud_owner_scoped_and_available_in_composer() {
     let state = test_state();
     let conv = open_chat(&state, "u_prompt", "prompt@hf").await;
 
-    let (status, body) = call(&state, get_auth("/prompts", "u_prompt", "prompt@hf")).await;
+    let (status, body) = call(
+        &state,
+        get_auth_with_language("/prompts", "u_prompt", "prompt@hf", "ja-JP, en;q=0.5"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Prompt library"));
     assert!(body.contains("__Host-csrf") || body.contains("csrf_token"));
+    assert!(body.contains(r#"<html lang="ja">"#));
+    assert!(body.contains(r#"href="/_gw/lang?to=ja" aria-current="true""#));
 
     let bad = form(&[
         ("title", "Incident"),
@@ -259,9 +265,10 @@ async fn public_share_snapshot_is_no_sso_escaped_and_revocable() {
     let share_path = extract_between(&owner_page, "/share/", "\"");
     let share_path = format!("/share/{share_path}");
 
-    let (status, public_body) = call(&state, get(&share_path)).await;
+    let (status, public_body) = call(&state, get_with_language(&share_path, "zh-CN")).await;
     assert_eq!(status, StatusCode::OK, "public share does not require SSO");
     assert!(public_body.contains("Familiar share"));
+    assert!(public_body.contains(r#"<html lang="zh-Hans">"#));
     assert!(public_body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(
         !public_body.contains("<script>alert(1)</script>"),
@@ -303,8 +310,10 @@ async fn public_share_snapshot_is_no_sso_escaped_and_revocable() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 
-    let (status, _) = call(&state, get(&share_path)).await;
+    let (status, error_body) = call(&state, get_with_language(&share_path, "ja-JP")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "revoked share is gone");
+    assert!(error_body.contains(r#"<html lang="ja">"#));
+    assert!(error_body.contains(r#"href="/_gw/lang?to=ja" aria-current="true""#));
 }
 
 async fn open_chat(state: &AppState, sub: &str, email: &str) -> String {
@@ -344,8 +353,12 @@ async fn body_string(resp: Response<Body>) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-fn get(uri: &str) -> Request<Body> {
-    Request::builder().uri(uri).body(Body::empty()).unwrap()
+fn get_with_language(uri: &str, accept_language: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header(header::ACCEPT_LANGUAGE, accept_language)
+        .body(Body::empty())
+        .unwrap()
 }
 
 fn get_auth(uri: &str, sub: &str, email: &str) -> Request<Body> {
@@ -353,6 +366,21 @@ fn get_auth(uri: &str, sub: &str, email: &str) -> Request<Body> {
         .uri(uri)
         .header("x-auth-subject", sub)
         .header("x-auth-email", email)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn get_auth_with_language(
+    uri: &str,
+    sub: &str,
+    email: &str,
+    accept_language: &str,
+) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header("x-auth-subject", sub)
+        .header("x-auth-email", email)
+        .header(header::ACCEPT_LANGUAGE, accept_language)
         .body(Body::empty())
         .unwrap()
 }
