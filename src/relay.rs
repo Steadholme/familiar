@@ -12,6 +12,25 @@ use serde::Serialize;
 
 use crate::config::Config;
 
+/// The OpenAI-compatible chat-completions path appended to a base `RELAY_URL`.
+const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
+
+/// Build the Relay endpoint from a configured `RELAY_URL` that may be EITHER a base URL
+/// (`http://relay:9080`) OR a full endpoint (`.../v1/chat/completions`). A known OpenAI-style
+/// suffix is stripped to recover the base, then `path` is appended — so both config styles resolve
+/// to the same URL and a mismatched value can never double up the path (D10c: familiar historically
+/// treated `RELAY_URL` as a full endpoint, cortex as a base; this tolerates both).
+fn relay_endpoint(configured: &str, path: &str) -> String {
+    let mut base = configured.trim_end_matches('/');
+    for suffix in ["/v1/chat/completions", "/v1/embeddings"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim_end_matches('/');
+            break;
+        }
+    }
+    format!("{base}{path}")
+}
+
 /// One chat message in the Relay request (`role` is `system` | `user` | `assistant`).
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatMessage {
@@ -56,7 +75,8 @@ pub async fn complete(
         "stream": false,
     });
 
-    let mut request = client.post(&config.relay_url).json(&payload);
+    let url = relay_endpoint(&config.relay_url, CHAT_COMPLETIONS_PATH);
+    let mut request = client.post(&url).json(&payload);
     if !config.relay_key.is_empty() {
         request = request.bearer_auth(&config.relay_key);
     }
@@ -98,8 +118,9 @@ pub async fn open_stream(
         "stream": true,
     });
 
+    let url = relay_endpoint(&config.relay_url, CHAT_COMPLETIONS_PATH);
     let mut request = client
-        .post(&config.relay_url)
+        .post(&url)
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .json(&payload);
     if !config.relay_key.is_empty() {
@@ -229,5 +250,29 @@ mod tests {
         ];
         let assembled: String = stream.iter().filter_map(|p| parse_delta(p)).collect();
         assert_eq!(assembled, "The estate is sovereign.");
+    }
+
+    #[test]
+    fn relay_endpoint_tolerates_base_and_full_url() {
+        // D10c: a base URL gets the path appended...
+        assert_eq!(
+            relay_endpoint("http://relay:9080", CHAT_COMPLETIONS_PATH),
+            "http://relay:9080/v1/chat/completions"
+        );
+        // ...a trailing slash is normalized...
+        assert_eq!(
+            relay_endpoint("http://relay:9080/", CHAT_COMPLETIONS_PATH),
+            "http://relay:9080/v1/chat/completions"
+        );
+        // ...and a full endpoint (familiar's legacy value) is NOT doubled up.
+        assert_eq!(
+            relay_endpoint("http://relay:9080/v1/chat/completions", CHAT_COMPLETIONS_PATH),
+            "http://relay:9080/v1/chat/completions"
+        );
+        // A full endpoint of a DIFFERENT path resolves against the recovered base.
+        assert_eq!(
+            relay_endpoint("http://relay:9080/v1/embeddings", CHAT_COMPLETIONS_PATH),
+            "http://relay:9080/v1/chat/completions"
+        );
     }
 }

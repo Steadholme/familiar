@@ -11,8 +11,9 @@ pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:9200";
 /// Public base URL of this console (used by the `/flows` route group for absolute links / hints).
 pub const DEFAULT_PUBLIC_BASE_URL: &str = "https://ami.w33d.xyz";
 
-/// Default Relay chat-completions endpoint (the in-network sovereign gateway).
-pub const DEFAULT_RELAY_URL: &str = "http://relay:9080/v1/chat/completions";
+/// Default Relay BASE URL (the in-network sovereign gateway). The chat-completions path is appended
+/// by `relay::relay_endpoint`, which also tolerates a full-endpoint value for backward compatibility.
+pub const DEFAULT_RELAY_URL: &str = "http://relay:9080";
 
 /// Default sibling compose base URLs the action deep-links point at (public, gateway-fronted). The
 /// action tools NEVER POST to these; they build a prefilled compose link the user opens themselves.
