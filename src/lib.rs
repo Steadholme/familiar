@@ -262,7 +262,7 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
 
     // Durability guard: in prod (or when REQUIRE_PERSISTENCE is truthy) the volatile in-memory
     // store silently drops every conversation/message/flow (both surfaces) on restart. Refuse to
-    // boot on it here — startup only, never mid-request. With HOLDFAST_PROFILE unset dev stays
+    // boot on it here — startup only, never mid-request. With STEADHOLME_PROFILE unset dev stays
     // memory-friendly.
     let require_persistence = env_prod_profile() || env_truthy("REQUIRE_PERSISTENCE");
 
@@ -296,7 +296,7 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
         "memory" => {
             if require_persistence {
                 return Err(
-                    "HOLDFAST_PROFILE=prod (or REQUIRE_PERSISTENCE) forbids the volatile in-memory \
+                    "STEADHOLME_PROFILE=prod (or REQUIRE_PERSISTENCE) forbids the volatile in-memory \
                      store: set FAMILIAR_STORE=postgres and FAMILIAR_DATABASE_URL (or DATABASE_URL)"
                         .to_string(),
                 );
@@ -346,10 +346,10 @@ fn build_http_client() -> reqwest::Client {
         .expect("failed to build reqwest client")
 }
 
-/// True when `HOLDFAST_PROFILE` names the production posture (`prod`, case-insensitive). Mirrors
+/// True when `STEADHOLME_PROFILE` names the production posture (`prod`, case-insensitive). Mirrors
 /// [`env_truthy`]: absent/other values leave dev in its memory-friendly default.
 fn env_prod_profile() -> bool {
-    std::env::var("HOLDFAST_PROFILE")
+    std::env::var("STEADHOLME_PROFILE")
         .unwrap_or_default()
         .trim()
         .eq_ignore_ascii_case("prod")
