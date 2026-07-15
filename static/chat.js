@@ -392,7 +392,7 @@
     title.textContent = "Familiar";
     var sub = document.createElement("p");
     sub.className = "empty-chat__sub";
-    sub.textContent = "Your HOLDFAST operator assistant. Open a new chat to begin.";
+    sub.textContent = "Your Steadholme operator assistant. Open a new chat to begin.";
     var f = document.createElement("form");
     f.method = "post";
     f.action = "/api/conversations";

@@ -2306,7 +2306,7 @@ fn render_empty(csrf: &str) -> String {
         r#"<div class="empty-chat">
   <div class="empty-chat__glyph" aria-hidden="true">{shield}</div>
   <h1 class="empty-chat__title">Familiar</h1>
-  <p class="empty-chat__sub">Your HOLDFAST operator assistant. Open a new chat to begin.</p>
+  <p class="empty-chat__sub">Your Steadholme operator assistant. Open a new chat to begin.</p>
   <form method="post" action="/api/conversations">
     <input type="hidden" name="csrf_token" value="{csrf}">
     <button class="btn btn-primary" type="submit">Start a new chat</button>
