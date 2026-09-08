@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 
 use crate::flows::model::{STATUS_DEGRADED, STATUS_DONE, STATUS_RUNNING};
-use crate::handlers::{app_css, appbar, esc};
+use crate::handlers::{appbar, esc};
 
 /// Branded page + error shells (flows-specific; the chat surface keeps its own templates).
 const PAGE_HTML: &str = include_str!("../../../templates/flows.html");
@@ -118,7 +118,6 @@ pub fn page(
     body: &str,
 ) -> String {
     PAGE_HTML
-        .replace("{{CSS}}", app_css())
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
@@ -159,7 +158,6 @@ pub fn render_error(
     theme: &str,
 ) -> (StatusCode, Html<String>) {
     let body = ERROR_HTML
-        .replace("{{CSS}}", app_css())
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))

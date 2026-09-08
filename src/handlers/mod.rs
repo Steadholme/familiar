@@ -3,7 +3,7 @@
 //! `health` is the unauthenticated liveness probe; `chat` carries the SSO-gated conversation UI and
 //! the message/Relay flow.
 //!
-//! The shared design tokens / CSS are embedded (via `include_str!`) and inlined into every page,
+//! The shared design tokens / CSS are embedded (via `include_str!`) and served as one static asset,
 //! matching the estate's Odyssey design language (the same tokens as the portal): light neutral
 //! canvas, white hairline-bordered surfaces, one restrained indigo accent, self-hosted Inter.
 
@@ -12,14 +12,19 @@ pub mod health;
 
 use std::sync::OnceLock;
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 
 /// Familiar-only CSS layered after Odyssey's canonical font, tokens, and components.
 pub const SERVICE_CSS: &str = include_str!("../../static/service.css");
+const CHAT_JS: &str = include_str!("../../static/chat.js");
+
+pub const APP_CSS_PATH: &str = "/assets/familiar-20260908.css";
+pub const CHAT_JS_PATH: &str = "/assets/familiar-chat-20260908.js";
 
 static APP_CSS: OnceLock<String> = OnceLock::new();
 
-/// Embedded design system, inlined into each rendered page's `<style>`.
+/// Embedded design system served by the immutable stylesheet endpoint.
 pub fn app_css() -> &'static str {
     APP_CSS
         .get_or_init(|| {
@@ -29,6 +34,29 @@ pub fn app_css() -> &'static str {
             css
         })
         .as_str()
+}
+
+pub async fn app_css_asset() -> Response {
+    immutable_asset(app_css(), "text/css; charset=utf-8")
+}
+
+pub async fn chat_js_asset() -> Response {
+    immutable_asset(CHAT_JS, "text/javascript; charset=utf-8")
+}
+
+fn immutable_asset(body: &'static str, content_type: &'static str) -> Response {
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 /// Cross-subdomain gateway logout (Familiar lives at ami.w33d.xyz; the IdP is at id.w33d.xyz).
@@ -263,7 +291,7 @@ pub fn error_page(status: StatusCode, message: &str, locale: odyssey::Locale) ->
 <html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>{code} {reason} · Familiar</title><style>{css}</style></head>
+<title>{code} {reason} · Familiar</title><link rel="stylesheet" href="/assets/familiar-20260908.css"></head>
 <body class="page-reading">
 {appbar}
 <main class="reader">
@@ -275,7 +303,6 @@ pub fn error_page(status: StatusCode, message: &str, locale: odyssey::Locale) ->
   </div>
 </main>
 </body></html>"#,
-        css = app_css(),
         appbar = appbar("chat", "—", "light", locale),
         lang = locale.bcp47(),
         code = code,
@@ -326,5 +353,7 @@ mod tests {
 
         assert!(html.contains(r#"<html lang="ja">"#));
         assert!(html.contains(r#"class="langswitch""#));
+        assert!(html.contains(r#"href="/assets/familiar-20260908.css""#));
+        assert!(!html.contains("<style>"));
     }
 }

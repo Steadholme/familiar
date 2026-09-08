@@ -40,6 +40,39 @@ fn test_state() -> AppState {
 }
 
 #[tokio::test]
+async fn static_assets_are_public_immutable_and_typed() {
+    for (path, content_type) in [
+        ("/assets/familiar-20260908.css", "text/css; charset=utf-8"),
+        (
+            "/assets/familiar-chat-20260908.js",
+            "text/javascript; charset=utf-8",
+        ),
+    ] {
+        let response = app(test_state())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            content_type
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_chat_flow_in_memory() {
     let state = test_state();
 
@@ -59,6 +92,9 @@ async fn full_chat_flow_in_memory() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Start a new chat"), "empty-state CTA");
+    assert!(body.contains(r#"href="/assets/familiar-20260908.css""#));
+    assert!(body.contains(r#"src="/assets/familiar-chat-20260908.js""#));
+    assert!(!body.contains("<style>"));
     assert!(body.contains(r#"<html lang="zh-Hans">"#));
     assert!(body.contains(r#"href="/_gw/lang?to=zh" aria-current="true""#));
 

@@ -56,6 +56,8 @@ async fn flows_console_renders() {
     assert_eq!(resp.status(), StatusCode::OK);
     let html = body_string(resp).await;
     assert!(html.contains("New flow"), "create-flow editor present");
+    assert!(html.contains(r#"href="/assets/familiar-20260908.css""#));
+    assert!(!html.contains("<style>"));
     // The cross-surface nav lets the user move to chat.
     assert!(html.contains("href=\"/\""), "Chat surface link present");
     assert!(

@@ -26,7 +26,7 @@ use crate::config::{
     PROMPT_TITLE_MAX_CHARS, SYSTEM_PROMPT_MAX_CHARS, TITLE_MAX_CHARS, TITLE_MAX_WORDS,
 };
 use crate::error::AppError;
-use crate::handlers::{app_css, appbar, esc, fmt_time, locale_of, theme_of, SHIELD_SVG};
+use crate::handlers::{appbar, esc, fmt_time, locale_of, theme_of, SHIELD_SVG};
 use crate::relay::{self, ChatMessage};
 use crate::store::{
     Conversation, ConversationShare, Message, PromptTemplate, ProposedAction, ACTION_PROPOSED,
@@ -39,8 +39,6 @@ const SHARE_HTML: &str = include_str!("../../templates/share.html");
 
 /// Progressive-enhancement client that streams the assistant reply over SSE and degrades to the
 /// native one-shot POST. Inlined into the page (no separate static route), mirroring `app_css()`.
-const CHAT_JS: &str = include_str!("../../static/chat.js");
-
 /// The graceful note shown (and persisted) when Relay is unreachable / errors. Markdown italic.
 const UNAVAILABLE_NOTE: &str = "_Familiar is temporarily unavailable — the model gateway did not \
 respond. Your message was saved; please try again._";
@@ -162,15 +160,13 @@ pub async fn index(
     let locale = locale_of(&headers);
     let theme = theme_of(&headers);
     let page = CHAT_HTML
-        .replace("{{CSS}}", app_css())
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
         .replace("{{TOPBAR}}", &appbar("chat", &email, theme, locale))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{CONVERSATIONS}}", &sidebar)
-        .replace("{{MAIN}}", &main)
-        .replace("{{SCRIPT}}", CHAT_JS);
+        .replace("{{MAIN}}", &main);
 
     Ok(html_with_cookie(page, set_cookie))
 }
@@ -190,7 +186,6 @@ pub async fn prompts_page(
     let locale = locale_of(&headers);
     let theme = theme_of(&headers);
     let page = PROMPTS_HTML
-        .replace("{{CSS}}", app_css())
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
@@ -199,8 +194,7 @@ pub async fn prompts_page(
         .replace("{{TITLE_MAX}}", &PROMPT_TITLE_MAX_CHARS.to_string())
         .replace("{{BODY_MAX}}", &PROMPT_BODY_MAX_CHARS.to_string())
         .replace("{{COUNT}}", &prompts.len().to_string())
-        .replace("{{PROMPTS}}", &render_prompts(&prompts, &csrf))
-        .replace("{{SCRIPT}}", CHAT_JS);
+        .replace("{{PROMPTS}}", &render_prompts(&prompts, &csrf));
     Ok(html_with_cookie(page, set_cookie))
 }
 
@@ -1920,7 +1914,7 @@ fn render_thread(
         </div>
       </div>
     </div>
-    <p class="composer__note">Familiar answers over the sovereign model gateway.</p>
+    <p class="composer__note"><kbd>&crarr;</kbd> send · <kbd>&uarr;&crarr;</kbd> newline</p>
   </form>
 </div>"#,
         title = esc(&conv.title),
@@ -2090,7 +2084,7 @@ fn render_share_controls(conv: &Conversation, shares: &[ConversationShare], csrf
 /// Render the prompt insert control inside the composer.
 fn render_prompt_picker(prompts: &[PromptTemplate]) -> String {
     if prompts.is_empty() {
-        return r#"<div class="prompt-picker"><a class="btn btn-ghost btn-sm" href="/prompts">Prompts</a><span class="composer__hint">Familiar answers over the sovereign model gateway.</span></div>"#.to_string();
+        return r#"<div class="prompt-picker"><a class="btn btn-ghost btn-sm" href="/prompts">Prompts</a></div>"#.to_string();
     }
 
     let mut options = String::new();
@@ -2180,7 +2174,6 @@ fn render_public_share(
         fmt_time(share.created_at)
     );
     SHARE_HTML
-        .replace("{{CSS}}", app_css())
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
@@ -2489,6 +2482,8 @@ mod tests {
         );
 
         assert!(html.contains(r#"<html lang="zh-Hans">"#));
+        assert!(html.contains(r#"href="/assets/familiar-20260908.css""#));
+        assert!(!html.contains("<style>"));
     }
 
     /// An empty persona reproduces today's behavior EXACTLY: one leading `system` message (the base

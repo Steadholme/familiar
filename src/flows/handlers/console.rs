@@ -269,12 +269,22 @@ async fn build_dashboard(
     let flow_list = render_flows(&flows, csrf);
     let run_list = render_runs(&runs, &flows);
 
+    // The four counters the design puts above the console. A failed run is the one number worth
+    // finding without opening the table, so it carries its own colour.
+    let succeeded = runs.iter().filter(|r| r.status == "succeeded").count();
+    let failed = runs.iter().filter(|r| r.status == "failed").count();
+
     format!(
         r##"<div class="console__head">
   <h1>Flows</h1>
-  <p class="sub">Chain Relay calls into named, replayable AI workflows for {email}. Each step's output feeds the next via <code>{{{{variable}}}}</code> interpolation.</p>
 </div>
 {banner}
+<div class="stat-grid">
+  <div class="stat"><div class="stat__num">{flow_count}</div><div class="stat__label">Flows</div></div>
+  <div class="stat"><div class="stat__num">{run_count}</div><div class="stat__label">Runs</div></div>
+  <div class="stat"><div class="stat__num stat--ok">{succeeded}</div><div class="stat__label">Succeeded</div></div>
+  <div class="stat"><div class="stat__num stat--down">{failed}</div><div class="stat__label">Failed</div></div>
+</div>
 <section class="card">
   <div class="card__head"><h2>New flow</h2></div>
   <div class="card__body">{editor}</div>
@@ -289,8 +299,11 @@ async fn build_dashboard(
     <div class="card__body--list">{run_list}</div>
   </section>
 </div>"##,
-        email = esc(&who.email),
         banner = banner_html,
+        flow_count = flows.len(),
+        run_count = runs.len(),
+        succeeded = succeeded,
+        failed = failed,
         editor = editor,
         flow_list = flow_list,
         run_list = run_list,
