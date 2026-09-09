@@ -26,7 +26,7 @@ use crate::config::{
     PROMPT_TITLE_MAX_CHARS, SYSTEM_PROMPT_MAX_CHARS, TITLE_MAX_CHARS, TITLE_MAX_WORDS,
 };
 use crate::error::AppError;
-use crate::handlers::{appbar, esc, fmt_time, locale_of, theme_of, SHIELD_SVG};
+use crate::handlers::{appbar, esc, fmt_time, locale_of, theme_of};
 use crate::relay::{self, ChatMessage};
 use crate::store::{
     Conversation, ConversationShare, Message, PromptTemplate, ProposedAction, ACTION_PROPOSED,
@@ -163,7 +163,7 @@ pub async fn index(
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
-        .replace("{{TOPBAR}}", &appbar("chat", &email, theme, locale))
+        .replace("{{TOPBAR}}", &appbar("chat", &email, theme, locale, &state.config.relay_model))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{CONVERSATIONS}}", &sidebar)
         .replace("{{MAIN}}", &main);
@@ -189,7 +189,7 @@ pub async fn prompts_page(
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
-        .replace("{{TOPBAR}}", &appbar("prompts", &email, theme, locale))
+        .replace("{{TOPBAR}}", &appbar("prompts", &email, theme, locale, &state.config.relay_model))
         .replace("{{CSRF}}", &esc(&csrf))
         .replace("{{TITLE_MAX}}", &PROMPT_TITLE_MAX_CHARS.to_string())
         .replace("{{BODY_MAX}}", &PROMPT_BODY_MAX_CHARS.to_string())
@@ -2177,7 +2177,7 @@ fn render_public_share(
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
-        .replace("{{GLYPH}}", SHIELD_SVG)
+        .replace("{{GLYPH}}", crate::handlers::SPARKLES_SVG)
         .replace("{{TITLE}}", &esc(&conv.title))
         .replace("{{META}}", &esc(&meta))
         .replace("{{MESSAGES}}", &bubbles)
@@ -2297,15 +2297,14 @@ fn render_bubble(m: &Message, conv_id: &str, csrf: &str) -> String {
 fn render_empty(csrf: &str) -> String {
     format!(
         r#"<div class="empty-chat">
-  <div class="empty-chat__glyph" aria-hidden="true">{shield}</div>
+  <div class="empty-chat__glyph empty-chat__glyph--mark" aria-hidden="true">{shield}</div>
   <h1 class="empty-chat__title">Familiar</h1>
-  <p class="empty-chat__sub">Your Steadholme operator assistant. Open a new chat to begin.</p>
   <form method="post" action="/api/conversations">
     <input type="hidden" name="csrf_token" value="{csrf}">
     <button class="btn btn-primary" type="submit">Start a new chat</button>
   </form>
 </div>"#,
-        shield = SHIELD_SVG,
+        shield = crate::handlers::SPARKLES_SVG,
         csrf = esc(csrf),
     )
 }
@@ -2482,7 +2481,7 @@ mod tests {
         );
 
         assert!(html.contains(r#"<html lang="zh-Hans">"#));
-        assert!(html.contains(r#"href="/assets/familiar-20260908.css""#));
+        assert!(html.contains(r#"href="/assets/familiar-20260909.css""#));
         assert!(!html.contains("<style>"));
     }
 

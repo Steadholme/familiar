@@ -88,7 +88,14 @@ pub async fn view(
 
     let locale = locale_of(&headers);
     let theme = theme_of(&headers);
-    Ok(Html(page("Run", Some(&who.email), locale, theme, &body)).into_response())
+    Ok(Html(page(
+        "Run",
+        Some(&who.email),
+        locale,
+        theme,
+        &state.config.relay_model,
+        &body,
+    )).into_response())
 }
 
 /// Render each step: its name, an ok/error pill, the interpolated prompt, and the completion.

@@ -840,3 +840,13 @@ pre, .code { font-family:var(--mono); font-size:12.5px; background:var(--surface
    accent is a pale pink, so white-on-pink loses contrast; restate it. */
 .btn-primary { color:var(--on-accent); }
 .btn-primary:hover { color:var(--on-accent); }
+
+/* The Figma AppBar (6:134) carries the model the answers ride, as a pill next
+   to the surfaces. It is a value, not a label, so it reads in mono. */
+.appbar .pill--model {
+  font-family:var(--mono); font-size:12px; letter-spacing:0;
+  background:var(--accent-soft); color:var(--accent-ink);
+  border:1px solid var(--accent-border); border-radius:999px;
+  padding:3px 10px; white-space:nowrap; flex:0 0 auto;
+}
+@media (max-width: 900px) { .appbar .pill--model { display:none; } }

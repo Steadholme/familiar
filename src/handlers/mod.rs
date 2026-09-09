@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 pub const SERVICE_CSS: &str = include_str!("../../static/service.css");
 const CHAT_JS: &str = include_str!("../../static/chat.js");
 
-pub const APP_CSS_PATH: &str = "/assets/familiar-20260908.css";
+pub const APP_CSS_PATH: &str = "/assets/familiar-20260909.css";
 pub const CHAT_JS_PATH: &str = "/assets/familiar-chat-20260908.js";
 
 static APP_CSS: OnceLock<String> = OnceLock::new();
@@ -172,7 +172,13 @@ fn themeswitch(current: &str) -> String {
 ///
 /// A blank/placeholder `email` (`""` or `"—"`, e.g. a no-session error page) still renders — the
 /// avatar falls back to a static user glyph and the name is omitted, never breaking the page.
-pub fn appbar(active: &str, email: &str, theme: &str, locale: odyssey::Locale) -> String {
+pub fn appbar(
+    active: &str,
+    email: &str,
+    theme: &str,
+    locale: odyssey::Locale,
+    model: &str,
+) -> String {
     let nav_item = |href: &str, label: &str, key: &str, icon: &str| {
         let (cls, current) = if active == key {
             ("appnav is-active", " aria-current=\"page\"")
@@ -203,6 +209,15 @@ pub fn appbar(active: &str, email: &str, theme: &str, locale: odyssey::Locale) -
         )
     };
 
+    let model_pill = if model.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<span class=\"pill pill--model\" title=\"Answers ride this model\">{}</span>",
+            esc(model)
+        )
+    };
+
     format!(
         r##"<header class="appbar">
   <a class="appbar__brand" href="/" aria-label="Steadholme Familiar">
@@ -210,6 +225,7 @@ pub fn appbar(active: &str, email: &str, theme: &str, locale: odyssey::Locale) -
     <span class="appbar__name"><b>Familiar</b><span>ami.w33d.xyz</span></span>
   </a>
   <nav class="appbar__nav" aria-label="Console surfaces">{chat_nav}{prompts_nav}{flows_nav}</nav>
+  {model_pill}
   <div class="appbar__spacer"></div>
   <div class="appbar__right">
     <a class="iconbtn" href="https://w33d.xyz" title="All apps" aria-label="All apps">{grid}</a>
@@ -232,6 +248,7 @@ pub fn appbar(active: &str, email: &str, theme: &str, locale: odyssey::Locale) -
 </header>"##,
         app = APP_ACCENT,
         app_soft = APP_ACCENT_SOFT,
+        model_pill = model_pill,
         sparkles = SPARKLES_SVG,
         chat_nav = nav_item("/", "Chat", "chat", CHAT_ICON_SVG),
         prompts_nav = nav_item("/prompts", "Prompts", "prompts", PROMPTS_ICON_SVG),
@@ -291,7 +308,7 @@ pub fn error_page(status: StatusCode, message: &str, locale: odyssey::Locale) ->
 <html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>{code} {reason} · Familiar</title><link rel="stylesheet" href="/assets/familiar-20260908.css"></head>
+<title>{code} {reason} · Familiar</title><link rel="stylesheet" href="/assets/familiar-20260909.css"></head>
 <body class="page-reading">
 {appbar}
 <main class="reader">
@@ -303,7 +320,7 @@ pub fn error_page(status: StatusCode, message: &str, locale: odyssey::Locale) ->
   </div>
 </main>
 </body></html>"#,
-        appbar = appbar("chat", "—", "light", locale),
+        appbar = appbar("chat", "—", "light", locale, ""),
         lang = locale.bcp47(),
         code = code,
         reason = esc(reason),
@@ -336,7 +353,7 @@ mod tests {
 
     #[test]
     fn appbar_embeds_language_switcher_next_to_theme_switcher() {
-        let html = appbar("chat", "user@example.test", "dark", odyssey::Locale::Zh);
+        let html = appbar("chat", "user@example.test", "dark", odyssey::Locale::Zh, "hf-sovereign");
 
         assert!(html.contains(r#"class="themeswitch""#));
         assert!(html.contains(r#"class="langswitch""#));
@@ -353,7 +370,7 @@ mod tests {
 
         assert!(html.contains(r#"<html lang="ja">"#));
         assert!(html.contains(r#"class="langswitch""#));
-        assert!(html.contains(r#"href="/assets/familiar-20260908.css""#));
+        assert!(html.contains(r#"href="/assets/familiar-20260909.css""#));
         assert!(!html.contains("<style>"));
     }
 }

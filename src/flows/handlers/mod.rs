@@ -115,6 +115,7 @@ pub fn page(
     email: Option<&str>,
     locale: odyssey::Locale,
     theme: &str,
+    model: &str,
     body: &str,
 ) -> String {
     PAGE_HTML
@@ -123,7 +124,7 @@ pub fn page(
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
         .replace(
             "{{APPBAR}}",
-            &appbar("flows", email.unwrap_or(""), theme, locale),
+            &appbar("flows", email.unwrap_or(""), theme, locale, model),
         )
         .replace("{{TITLE}}", &esc(title))
         .replace("{{BODY}}", body)
@@ -161,9 +162,11 @@ pub fn render_error(
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
+        // The error page has no request state, and a model pill is not a fact
+        // about a failure — the bar renders without it.
         .replace(
             "{{APPBAR}}",
-            &appbar("flows", email.unwrap_or(""), theme, locale),
+            &appbar("flows", email.unwrap_or(""), theme, locale, ""),
         )
         .replace("{{STATUS}}", &status.as_u16().to_string())
         .replace("{{HEADING}}", &esc(heading))
@@ -203,6 +206,7 @@ mod tests {
             Some("user@example.test"),
             odyssey::Locale::Ja,
             "light",
+            "hf-sovereign",
             "<p>body</p>",
         );
 

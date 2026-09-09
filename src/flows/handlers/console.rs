@@ -234,7 +234,14 @@ async fn render(
     let body = build_dashboard(state, who, csrf, &banner).await;
     html_with_csrf(
         status,
-        page("Flows", Some(&who.email), locale, theme, &body),
+        page(
+            "Flows",
+            Some(&who.email),
+            locale,
+            theme,
+            &state.config.relay_model,
+            &body,
+        ),
         csrf,
     )
 }
