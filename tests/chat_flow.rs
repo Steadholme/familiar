@@ -42,7 +42,7 @@ fn test_state() -> AppState {
 #[tokio::test]
 async fn static_assets_are_public_immutable_and_typed() {
     for (path, content_type) in [
-        ("/assets/familiar-20260908.css", "text/css; charset=utf-8"),
+        ("/assets/familiar-20260909.css", "text/css; charset=utf-8"),
         (
             "/assets/familiar-chat-20260908.js",
             "text/javascript; charset=utf-8",
@@ -92,7 +92,7 @@ async fn full_chat_flow_in_memory() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Start a new chat"), "empty-state CTA");
-    assert!(body.contains(r#"href="/assets/familiar-20260908.css""#));
+    assert!(body.contains(r#"href="/assets/familiar-20260909.css""#));
     assert!(body.contains(r#"src="/assets/familiar-chat-20260908.js""#));
     assert!(!body.contains("<style>"));
     assert!(body.contains(r#"<html lang="zh-Hans">"#));
